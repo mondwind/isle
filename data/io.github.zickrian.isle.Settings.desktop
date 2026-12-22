@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Isle Settings
+Comment=The island at the top of the screen
+Exec=@BINDIR@/isle-cosmic --settings
+Icon=io.github.zickrian.isle
+Categories=Settings;
+Keywords=island;notch;clock;
+OnlyShowIn=COSMIC;

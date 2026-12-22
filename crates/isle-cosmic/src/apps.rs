@@ -26,11 +26,35 @@ pub struct App {
     pub id: String,
     pub name: String,
     pub icon: String,
+    /// It is not to be listed.
+    hidden: bool,
 }
 
 /// The app whose windows are called `id`; none without a desktop file.
 pub fn find(id: &str) -> Option<App> {
     find_in(&folders(), id)
+}
+
+/// Every app that shows among COSMIC's own, by name, but those in `but`.
+pub fn all(but: &[String]) -> Vec<App> {
+    all_in(&folders(), but)
+}
+
+fn all_in(folders: &[PathBuf], but: &[String]) -> Vec<App> {
+    let mut seen = std::collections::HashSet::new();
+    let mut apps: Vec<App> = folders
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .flatten()
+        .filter(|file| file.path().extension().is_some_and(|end| end == "desktop"))
+        // The user's own file of a name stands for the system's.
+        .filter(|file| seen.insert(file.file_name()))
+        .filter_map(|file| read(&file.path()))
+        .filter(|app| !app.hidden && !but.contains(&app.id))
+        .collect();
+    apps.sort_by_key(|app| app.name.to_lowercase());
+    apps
 }
 
 /// What isled knows the app by whose windows are called `window`, and its name.
@@ -82,6 +106,7 @@ fn read(path: &Path) -> Option<App> {
         match line.split_once('=') {
             Some(("Name", name)) => app.name = name.trim().into(),
             Some(("Icon", icon)) => app.icon = icon.trim().into(),
+            Some(("NoDisplay" | "Hidden", on)) => app.hidden |= on.trim() == "true",
             _ => {}
         }
     }
@@ -225,6 +250,20 @@ mod tests {
         assert_eq!((app.name.as_str(), app.icon.as_str()), ("Files", "files"));
         assert_eq!(find_in(&folders, "../org.x.Files"), None);
         assert_eq!(find_in(&folders, "other"), None);
+        std::fs::write(
+            folder.join("b.desktop"),
+            "[Desktop Entry]\nName=Helper\nNoDisplay=true\n",
+        )
+        .unwrap();
+        std::fs::write(folder.join("c.desktop"), "[Desktop Entry]\nName=Atlas\n").unwrap();
+        let names = |but: &[String]| -> Vec<String> {
+            all_in(&folders, but)
+                .into_iter()
+                .map(|app| app.name)
+                .collect()
+        };
+        assert_eq!(names(&[]), ["Atlas", "Files"]);
+        assert_eq!(names(&["c.desktop".into()]), ["Files"]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

@@ -123,9 +123,29 @@ impl Page {
         }
     }
 
+    /// Every page in the tabs' order: one the setting leaves out comes after the page it follows by itself.
+    pub fn order(settings: &Settings) -> Vec<Page> {
+        let mut order: Vec<Page> = Vec::new();
+        for page in (settings.page_order.iter()).filter_map(|id| Self::from_id(id)) {
+            if !order.contains(&page) {
+                order.push(page);
+            }
+        }
+        for (i, page) in Self::ALL.iter().enumerate() {
+            if !order.contains(page) {
+                let before = Self::ALL[..i].iter().rev();
+                let at = before
+                    .filter_map(|other| order.iter().position(|p| p == other))
+                    .next();
+                order.insert(at.map_or(0, |at| at + 1), *page);
+            }
+        }
+        order
+    }
+
     /// The pages with a tab; the AI plans' once there is one.
     pub fn shown(settings: &Settings, model: &Model) -> Vec<Page> {
-        let mut pages: Vec<Page> = Self::ALL
+        let mut pages: Vec<Page> = Self::order(settings)
             .into_iter()
             .filter(|page| match page {
                 Page::Devices => settings.devices_page,
@@ -169,6 +189,8 @@ pub enum Action {
     Seek(f32, f32),
     /// The lyrics beside the player, or not.
     Lyrics,
+    /// Isle's settings.
+    Settings,
     Tick(u64, bool),
     Type(Field),
     Enter(Field),
@@ -513,6 +535,12 @@ mod tests {
         for page in [Page::Devices, Page::Apps, Page::Usage] {
             assert!(!Page::shown(&settings, &model).contains(&page));
         }
+        settings.page_order = ["timer", "nonsense", "home", "timer"]
+            .map(String::from)
+            .into();
+        let order = Page::order(&settings);
+        assert_eq!(order[..3], [Page::Timer, Page::Reminders, Page::Shelf]);
+        assert_eq!(order.len(), Page::ALL.len());
         settings.hidden_pages = Page::ALL.iter().map(|page| page.id().to_owned()).collect();
         assert_eq!(Page::shown(&settings, &model), [Page::Home]);
     }

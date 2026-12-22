@@ -75,6 +75,10 @@ pub enum Said {
     Saved(Result<PathBuf, String>),
     /// Open on a page ("" for the usual one), or close if it is open there.
     Toggle(String),
+    /// Open Isle's settings.
+    Settings,
+    /// What a bug report says.
+    Report(String),
 }
 
 /// An app that was in front: its id, its name, since when (ms since 1970) and for how long (ms).
@@ -173,6 +177,29 @@ pub fn start(said: Sender<Said>) -> anyhow::Result<Bus> {
 
 /// `isle-cosmic --open [page]`: asks the island that runs.
 pub fn toggle(page: &str) -> anyhow::Result<()> {
+    ask("Toggle", &(page,))
+}
+
+/// `isle-cosmic --settings`: asks the island that runs, started first where none does.
+pub fn settings() -> anyhow::Result<()> {
+    if ask("Settings", &()).is_ok() {
+        return Ok(());
+    }
+    crate::setup::start()?;
+    // It is there once it has its name on the bus.
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if ask("Settings", &()).is_ok() {
+            return Ok(());
+        }
+    }
+    ask("Settings", &())
+}
+
+fn ask<B>(method: &str, body: &B) -> anyhow::Result<()>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -182,8 +209,8 @@ pub fn toggle(page: &str) -> anyhow::Result<()> {
                 Some(OWN),
                 OWN_PATH,
                 Some("io.github.zickrian.isle.Cosmic1"),
-                "Toggle",
-                &(page,),
+                method,
+                body,
             )
             .await
             .context("the island isn't running")?;
@@ -205,6 +232,11 @@ impl Own {
         }
         self.0.send(Said::Toggle(page.to_owned())).ok();
         Ok(())
+    }
+
+    /// Opens Isle's settings.
+    fn settings(&self) {
+        self.0.send(Said::Settings).ok();
     }
 }
 

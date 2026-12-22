@@ -29,6 +29,16 @@ pub enum ClockFormat {
     TwentyFour,
 }
 
+/// Whether the clock shows seconds: as COSMIC's own, always, or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Seconds {
+    #[default]
+    System,
+    Show,
+    Hide,
+}
+
 /// What opens the island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +97,15 @@ pub struct Settings {
     pub clock_date: bool,
     pub clock_format: ClockFormat,
     pub clock_meridiem: bool,
+    pub clock_seconds: Seconds,
+    /// The clock on the closed island.
+    pub island_clock: bool,
+    /// The song in the clock's place while music plays.
+    pub compact_song_title: bool,
+    /// The open island's tab shows no name.
+    pub icon_only_tabs: bool,
+    /// The pointer resting on a tab turns to its page.
+    pub hover_tabs: bool,
     pub lyrics_online: bool,
     pub lyrics_netease: bool,
     pub album_covers: bool,
@@ -118,6 +137,8 @@ pub struct Settings {
     pub usage_warn: u32,
     pub usage_critical: u32,
     pub hidden_pages: Vec<String>,
+    /// The tabs' order; empty for Isle's own.
+    pub page_order: Vec<String>,
     /// Keeps what was copied, for the Shelf.
     pub clipboard_history: bool,
     /// The apps (by their desktop files) whose copies it leaves out.
@@ -125,6 +146,17 @@ pub struct Settings {
     /// The pages with a card on Home.
     pub home_cards: Vec<String>,
 }
+
+/// Known password managers.
+const IGNORED: [&str; 7] = [
+    "org.keepassxc.KeePassXC.desktop",
+    "com.bitwarden.desktop.desktop",
+    "bitwarden.desktop",
+    "1password.desktop",
+    "org.gnome.World.Secrets.desktop",
+    "org.gnome.seahorse.Application.desktop",
+    "proton-pass.desktop",
+];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -138,6 +170,11 @@ impl Default for Settings {
             clock_date: false,
             clock_format: ClockFormat::System,
             clock_meridiem: true,
+            clock_seconds: Seconds::System,
+            island_clock: true,
+            compact_song_title: false,
+            icon_only_tabs: false,
+            hover_tabs: false,
             lyrics_online: true,
             lyrics_netease: false,
             album_covers: true,
@@ -163,8 +200,9 @@ impl Default for Settings {
             usage_warn: 80,
             usage_critical: 95,
             hidden_pages: Vec::new(),
+            page_order: Vec::new(),
             clipboard_history: true,
-            clipboard_ignored_apps: Vec::new(),
+            clipboard_ignored_apps: IGNORED.map(String::from).to_vec(),
             home_cards: ["notifications", "timer", "reminders", "calendar"]
                 .map(String::from)
                 .to_vec(),
@@ -224,7 +262,11 @@ impl Settings {
         Hours {
             twelve,
             meridiem: twelve && self.clock_meridiem,
-            seconds: cosmic.seconds,
+            seconds: match self.clock_seconds {
+                Seconds::System => cosmic.seconds,
+                Seconds::Show => true,
+                Seconds::Hide => false,
+            },
         }
     }
 }

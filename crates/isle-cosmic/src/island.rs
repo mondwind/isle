@@ -52,6 +52,8 @@ const HEADER: f32 = 36.0;
 /// A tab without its name.
 const TAB: f32 = 36.0;
 const PAGE: f32 = 150.0;
+/// The gear at the header's right, and the room before it.
+const GEAR: f32 = 27.0;
 const INSET: f32 = 20.0;
 const NOTCH_OPEN: Look = Look::new(HEADER + PAGE + INSET, 32.0, 22.0, 0.0);
 const PILL_OPEN: Look = Look::new(HEADER + PAGE + INSET, 32.0, 0.0, 8.0);
@@ -64,6 +66,13 @@ const SIGN_GAP: f32 = 14.0;
 const UNSEEN: f32 = 6.0;
 const CLOCK: crate::canvas::Style = figures(16.0, 600);
 
+/// The artist of the song in the clock's place, both together no wider than this.
+const SONG_BY: crate::canvas::Style = figures(14.0, 400);
+const SONG_MOST: f32 = 200.0;
+
+/// The pointer rests this long on a tab to turn to it; not at once as the island opens.
+const TAB_AFTER: Duration = Duration::from_millis(150);
+const TAB_AFTER_OPEN: Duration = Duration::from_millis(400);
 const CLOSE_AFTER: Duration = Duration::from_millis(300);
 /// A page picked by hand is opened on again for this long.
 const PICKED_FOR: Duration = Duration::from_secs(300);
@@ -284,6 +293,7 @@ pub enum Want {
     Open(String),
     /// Drag this file out, from where the pointer is pressed.
     Drag(String),
+    Settings,
 }
 
 pub struct Island {
@@ -340,6 +350,9 @@ pub struct Island {
     pastes: bool,
     /// The file on the shelf under a press, and where it was pressed; and whether it is on its way out.
     pressing: Option<(String, (f32, f32))>,
+    /// The tab the pointer rests on, and when that turns to it.
+    resting: Option<(Page, Instant)>,
+    opened: Instant,
     dragging: bool,
     /// The file pressed last, and when: pressed twice it opens.
     clicked: Option<(String, Instant)>,
@@ -458,6 +471,8 @@ impl Island {
             clips: History::default(),
             pastes: false,
             pressing: None,
+            resting: None,
+            opened: now.steady,
             dragging: false,
             clicked: None,
             previews: HashMap::new(),
@@ -564,6 +579,8 @@ impl Island {
 
     pub fn hear(&mut self, said: Said, now: &Now) {
         match said {
+            // The window's own.
+            Said::Settings | Said::Report(_) => {}
             Said::Service(there) => {
                 self.model = Model {
                     service: there,
@@ -1143,6 +1160,7 @@ impl Island {
         self.closes = None;
         self.song = None;
         self.view = View::Open;
+        self.opened = now.steady;
         self.watch();
         self.arrive(now);
     }
@@ -1155,6 +1173,7 @@ impl Island {
         self.focused = false;
         self.closes = None;
         self.opens = None;
+        self.resting = None;
         self.seeking = None;
         self.pressing = None;
         self.ui.focus = None;
@@ -1174,8 +1193,9 @@ impl Island {
         if page == self.ui.page {
             return;
         }
-        let forward = Page::ALL.iter().position(|p| *p == page)
-            > Page::ALL.iter().position(|p| *p == self.ui.page);
+        let order = Page::order(&self.settings);
+        let at = |page| order.iter().position(|p| *p == page);
+        let forward = at(page) > at(self.ui.page);
         if !self.settings.reduce_motion {
             let ease = Ease::at_rest(0.0, now.steady).towards(
                 1.0,
@@ -1261,6 +1281,7 @@ impl Island {
             }
             self.resume_alert(now);
         }
+        self.rest_on_tab(now);
         if let (Some((uri, from)), Some(at)) = (&self.pressing, at)
             && (at.0 - from.0).hypot(at.1 - from.1) > PULL
         {
@@ -1270,6 +1291,24 @@ impl Island {
         }
         if let (Some(track), Some((x, _))) = (self.seeking, at) {
             self.seek(track, x);
+        }
+    }
+
+    /// The pointer resting on a tab turns to its page.
+    fn rest_on_tab(&mut self, now: &Now) {
+        let on = self.settings.hover_tabs && self.view() == View::Open && !self.dragging;
+        let at = self.pointer.filter(|_| on);
+        let page = at.and_then(|at| {
+            let hit = (self.targets.iter().rev()).find(|target| target.rect.contains(at))?;
+            match hit.action {
+                Action::Show(page) if at.1 < HEADER && page != self.ui.page => Some(page),
+                _ => None,
+            }
+        });
+        if self.resting.map(|(page, _)| page) != page {
+            // Not on its way in, past the tabs.
+            let soon = (now.steady + TAB_AFTER).max(self.opened + paced(TAB_AFTER_OPEN));
+            self.resting = page.map(|page| (page, soon));
         }
     }
 
@@ -1402,6 +1441,11 @@ impl Island {
     fn act(&mut self, action: Action, now: &Now) {
         match action {
             Action::Show(page) => self.pick(page, now),
+            // In a window of their own: the island gets out of its way.
+            Action::Settings => {
+                self.close(now);
+                self.wants.push(Want::Settings);
+            }
             Action::Call(call) => {
                 self.calls.push(call);
                 // An alert's button answers it.
@@ -1703,6 +1747,10 @@ impl Island {
         if due(self.opens) {
             self.open(None, false, now);
         }
+        if let Some((page, _)) = self.resting.filter(|(_, at)| due(Some(*at))) {
+            self.resting = None;
+            self.pick(page, now);
+        }
         if due(self.closes) {
             self.closes = None;
             // Not while something is being written.
@@ -1786,7 +1834,11 @@ impl Island {
         let mut at: Option<Instant> = None;
         let mut by = |when: Instant| at = Some(at.map_or(when, |at| at.min(when)));
         let in_ms = |ms: i64| now.steady + Duration::from_millis(ms.max(1) as u64);
-        for when in [self.opens, self.closes, self.song].into_iter().flatten() {
+        let resting = self.resting.map(|(_, at)| at);
+        for when in [self.opens, self.closes, self.song, resting]
+            .into_iter()
+            .flatten()
+        {
             by(when);
         }
         if let Some(until) = self.alert.as_ref().and_then(|shown| shown.until) {
@@ -1801,7 +1853,7 @@ impl Island {
         let second = now.wall.second() as u32;
         let ms = now.wall.millisecond() as u32;
         by(in_ms(i64::from(clock::next_tick_ms(
-            self.cosmic.seconds,
+            self.settings.hours(self.cosmic).seconds,
             second,
             ms,
         ))));
@@ -2013,7 +2065,7 @@ impl Island {
                 } else {
                     (PILL_LEAST, 8.0)
                 };
-                let clock = c.measure(&clock::steady(&self.clock(now)), CLOCK);
+                let clock = self.middle(c, now);
                 let side = self.signs(c, now);
                 let side = if side > 0.0 { side + SIGN_GAP } else { 0.0 };
                 (clock + 2.0 * (side + inset)).ceil().max(least)
@@ -2036,11 +2088,15 @@ impl Island {
     /// What the tabs, the date and the time take.
     fn header_width(&self, c: &mut Draw, now: &Now) -> f32 {
         let tabs = Page::shown(&self.settings, &self.model).len() as f32 * (TAB + 2.0);
-        let name = c.measure(self.ui.page.name(), style(13.0, 600)) + 10.0;
+        let name = if self.settings.icon_only_tabs {
+            0.0
+        } else {
+            c.measure(self.ui.page.name(), style(13.0, 600)) + 10.0
+        };
         let (day, time) = self.date_and_time(now);
         let day = c.measure(&day, style(13.0, 400)) + 8.0;
         let time = c.measure(&time, figures(13.0, 600));
-        (12.0 + tabs + name + 12.0 + day + time + INSET).ceil()
+        (12.0 + tabs + name + 12.0 + day + time + GEAR + INSET).ceil()
     }
 
     fn date_and_time(&self, now: &Now) -> (String, String) {
@@ -2052,7 +2108,32 @@ impl Island {
         (clock::long_day(at), time)
     }
 
+    /// The song in the clock's place: its title and its artist.
+    fn song_title(&self) -> Option<(&str, &str)> {
+        let song = &self.model.playing;
+        let shows = self.settings.compact_song_title && song.shows() && song.playing();
+        shows.then_some((song.title.as_str(), song.artist.as_str()))
+    }
+
+    /// How wide what is in the middle of the closed island is.
+    fn middle(&self, c: &mut Draw, now: &Now) -> f32 {
+        match self.song_title() {
+            Some((title, artist)) => {
+                let artist = if artist.is_empty() {
+                    0.0
+                } else {
+                    c.measure(artist, SONG_BY) + 7.0
+                };
+                (c.measure(title, CLOCK) + artist).min(SONG_MOST)
+            }
+            None => c.measure(&clock::steady(&self.clock(now)), CLOCK),
+        }
+    }
+
     fn clock(&self, now: &Now) -> String {
+        if !self.settings.island_clock {
+            return String::new();
+        }
         let at = now.moment();
         let (time, half) = self.settings.hours(self.cosmic).time(at);
         let mut text = if self.settings.clock_date {
@@ -2126,8 +2207,16 @@ impl Island {
         let notch = self.settings.island_shape == Shape::Notch;
         let look = if notch { NOTCH } else { PILL };
         let cy = look.height / 2.0;
-        let clock = self.clock(now);
-        let wide = c.centred(&clock, CLOCK, WIDTH / 2.0, cy, WHITE, 1.0);
+        let wide = match self.song_title() {
+            Some((title, artist)) => {
+                let wide = self.middle(c, now);
+                let x = (WIDTH - wide) / 2.0;
+                let of = c.fitted(title, CLOCK, x, cy, wide, WHITE, 1.0) + 7.0;
+                c.fitted(artist, SONG_BY, x + of, cy, wide - of, WHITE, 0.7);
+                wide
+            }
+            None => c.centred(&self.clock(now), CLOCK, WIDTH / 2.0, cy, WHITE, 1.0),
+        };
         let left = WIDTH / 2.0 - wide / 2.0 - SIGN_GAP;
         let right = WIDTH / 2.0 + wide / 2.0 + SIGN_GAP;
         let playing = self.model.playing.shows();
@@ -2258,14 +2347,17 @@ impl Island {
             let on = page == self.ui.page;
             let set = style(13.0, 600);
             let mut wide = TAB;
-            if on {
+            let named = on && !self.settings.icon_only_tabs;
+            if named {
                 wide += 6.0 + c.measure(page.name(), set);
             }
             let tab = Rect::new(x, cy - 13.0, wide, 26.0);
             let lit = c.target(tab, Action::Show(page));
             if on {
                 c.fill(tab, 13.0, WHITE, 0.14);
-                c.text(page.name(), set, x + 32.0, cy, WHITE, 1.0);
+                if named {
+                    c.text(page.name(), set, x + 32.0, cy, WHITE, 1.0);
+                }
             }
             let alpha = if on || lit { 1.0 } else { 0.6 };
             let icon = match page {
@@ -2278,6 +2370,17 @@ impl Island {
             }
             x += wide + 2.0;
         }
+        let gear = Rect::new(right - 21.0, cy - 13.0, 26.0, 26.0);
+        let lit = c.target(gear, Action::Settings);
+        c.icon(
+            "settings",
+            gear.cx(),
+            cy,
+            16.0,
+            WHITE,
+            if lit { 1.0 } else { 0.6 },
+        );
+        let right = right - GEAR;
         let (day, time) = self.date_and_time(now);
         let wide = c.ending(&time, figures(13.0, 600), right, cy, WHITE, 1.0);
         c.ending(&day, style(13.0, 400), right - wide - 8.0, cy, WHITE, 0.9);
@@ -2535,6 +2638,34 @@ mod tests {
         island.point(Some((rect.cx(), rect.cy())), now);
         island.press(Button::Left, now);
         island.release(now);
+    }
+
+    #[test]
+    fn a_tab_opens_as_the_pointer_rests_on_it() {
+        let mut island = island(Settings {
+            hover_tabs: true,
+            icon_only_tabs: true,
+            ..Settings::default()
+        });
+        island.hear(Said::Toggle(String::new()), &at(0));
+        settle(&mut island, 0, "icon-only");
+        let tab = island.targets.iter().find_map(|target| {
+            let shows = target.action == Action::Show(Page::Timer) && target.rect.y < HEADER;
+            shows.then(|| (target.rect.cx(), target.rect.cy()))
+        });
+        island.point(tab, &at(5000));
+        island.tick(&at(5100));
+        assert_eq!(island.page(), Page::Home);
+        island.tick(&at(5200));
+        assert_eq!(island.page(), Page::Timer);
+        // The gear opens the settings, and the island gets out of the way.
+        settle(&mut island, 5200, "gear");
+        let gear = (island.targets.iter()).find(|target| target.action == Action::Settings);
+        let gear = gear.map(|target| (target.rect.cx(), target.rect.cy()));
+        island.point(gear, &at(9000));
+        island.press(Button::Left, &at(9000));
+        assert_eq!(island.wants(), [Want::Settings]);
+        assert_eq!(island.view(), View::Closed);
     }
 
     #[test]

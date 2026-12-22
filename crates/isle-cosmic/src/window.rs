@@ -35,6 +35,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure, SurfaceKind,
 };
+use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
@@ -68,10 +69,13 @@ use crate::protocols::toplevel_info::zcosmic_toplevel_info_v1::ZcosmicToplevelIn
 use crate::protocols::toplevel_management::zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1;
 use crate::settings::{CosmicClock, Places, Settings};
 use crate::windows::Windows;
+use dialog::Dialog;
 
-/// Without a key or the pointer for this long, nobody is there: the bars rest and reminders wait.
+mod dialog;
+
 /// Time for the window in front to get the keyboard back before pasting.
 const PASTE_AFTER: Duration = Duration::from_millis(150);
+/// Without a key or the pointer for this long, nobody is there: the bars rest and reminders wait.
 const IDLE_MS: u32 = 60_000;
 /// And this long, no app is in use any more.
 const AWAY_MS: u32 = 300_000;
@@ -112,11 +116,14 @@ pub fn run() -> anyhow::Result<()> {
         .handle()
         .insert_source(heard, |event, (), window: &mut Window| {
             if let Event::Msg(said) = event {
-                if let Said::Toggle(page) = said {
-                    window.reread();
-                    window.toggle(page);
-                } else {
-                    window.island.hear(said, &Now::read());
+                match said {
+                    Said::Toggle(page) => {
+                        window.reread();
+                        window.toggle(page);
+                    }
+                    Said::Settings => window.open_dialog(),
+                    Said::Report(report) => window.reported(report),
+                    said => window.island.hear(said, &Now::read()),
                 }
                 window.changed();
             }
@@ -143,6 +150,8 @@ pub fn run() -> anyhow::Result<()> {
         windows,
         clipboard,
         typed_into: false,
+        xdg: XdgShell::bind(&globals, &qh).ok(),
+        dialog: None,
         drags,
         said,
         overlaps,
@@ -241,6 +250,9 @@ pub struct Window {
     events: LoopHandle<'static, Window>,
     /// The keyboard is the island's.
     typed_into: bool,
+    xdg: Option<XdgShell>,
+    /// Isle's settings, while they are open.
+    dialog: Option<Dialog>,
     compositor: CompositorState,
     layers: LayerShell,
     shm: Shm,
@@ -538,6 +550,7 @@ impl Window {
             next = next.into_iter().chain(self.surfaces[index].next).min();
         }
         self.next = next.into_iter().chain(probe).min();
+        self.draw_dialog();
         self.keyboard_mode();
         self.point();
         for call in self.island.calls() {
@@ -699,6 +712,7 @@ impl Window {
             })),
             Want::Open(uri) => files::open(&uri),
             Want::Drag(uri) => self.drag_out(uri),
+            Want::Settings => self.open_dialog(),
         }
     }
 
@@ -773,7 +787,10 @@ impl Window {
 
     /// The pointer's shape, as what is under it asks.
     fn point(&mut self) {
-        let over = self.island.over();
+        let over = match &self.dialog {
+            Some(dialog) if dialog.pointed() => dialog.over(),
+            _ => self.island.over(),
+        };
         if let Some(pointer) = &mut self.pointer
             && let Some(shape) = &pointer.shape
             && pointer.over.is_some_and(|before| before != over)
@@ -803,6 +820,9 @@ impl Window {
 
     fn pressed(&mut self, event: KeyEvent) {
         if let Some(key) = key(&event, &self.modifiers) {
+            if self.dialog.as_ref().is_some_and(Dialog::typed_into) {
+                return self.dialog_key(&key);
+            }
             self.island.key(key, &Now::read());
             self.changed();
         }
@@ -907,6 +927,12 @@ impl CompositorHandler for Window {
         factor: i32,
     ) {
         // Only where COSMIC gives no finer one.
+        if let Some(dialog) = self.dialog.as_mut().filter(|d| d.is(surface)) {
+            if dialog.whole_scales() {
+                dialog.rescale(factor as f32);
+            }
+            return;
+        }
         self.rescale(
             |s| s.layer.wl_surface() == surface && s.fraction.is_none(),
             factor as f32,
@@ -931,6 +957,8 @@ impl CompositorHandler for Window {
     ) {
         if let Some(index) = self.which(surface) {
             self.surfaces[index].waits = false;
+        } else if let Some(dialog) = self.dialog.as_mut().filter(|d| d.is(surface)) {
+            dialog.shown();
         }
     }
 
@@ -1123,6 +1151,8 @@ impl KeyboardHandler for Window {
             self.typed_into = true;
             self.island.focus(true, &Now::read());
             self.changed();
+        } else if let Some(dialog) = self.dialog.as_mut().filter(|d| d.is(surface)) {
+            dialog.focus(true);
         }
     }
 
@@ -1138,6 +1168,8 @@ impl KeyboardHandler for Window {
             self.typed_into = false;
             self.island.focus(false, &Now::read());
             self.changed();
+        } else if let Some(dialog) = self.dialog.as_mut().filter(|d| d.is(surface)) {
+            dialog.focus(false);
         }
     }
 
@@ -1196,6 +1228,10 @@ impl PointerHandler for Window {
         events: &[PointerEvent],
     ) {
         for event in events {
+            if self.dialog.as_ref().is_some_and(|d| d.is(&event.surface)) {
+                self.dialog_pointer(event);
+                continue;
+            }
             let Some(index) = self.which(&event.surface) else {
                 continue;
             };
@@ -1307,6 +1343,9 @@ impl Dispatch2<WpFractionalScaleV1, Window> for Extra {
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             // In 120ths.
+            if let Some(dialog) = window.dialog.as_mut().filter(|d| d.has(object)) {
+                return dialog.rescale(scale as f32 / 120.0);
+            }
             window.rescale(
                 |s| s.fraction.as_ref() == Some(object),
                 scale as f32 / 120.0,

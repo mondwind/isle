@@ -15,7 +15,9 @@ cargo build --release --locked -p isle-daemon -p isle-cosmic
 rm -rf "$OUT" "$OUT.tar.gz" "$OUT.tar.gz.sha256"
 install -Dm755 -t "$OUT/bin" "$BUILT/isled" "$BUILT/isle-cosmic"
 install -Dm755 -t "$OUT/scripts" scripts/install-cosmic.sh scripts/uninstall-cosmic.sh
-install -Dm644 -t "$OUT/data" data/io.github.zickrian.isle.Daemon.service data/isled.service data/isle-cosmic.service
+install -Dm644 -t "$OUT/data" data/io.github.zickrian.isle.Daemon.service data/isled.service data/isle-cosmic.service \
+    data/io.github.zickrian.isle.Settings.desktop
+install -Dm644 packaging/windows/isle.svg "$OUT/data/isle.svg"
 install -Dm644 -t "$OUT" README.md CHANGELOG.md LICENSE data/fonts/Inter-LICENSE.txt
 
 tar -C dist --owner=0 --group=0 -cf - "$NAME" | gzip -9n > "$OUT.tar.gz"

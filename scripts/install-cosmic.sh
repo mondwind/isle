@@ -13,6 +13,7 @@ BINDIR="$HOME/.local/bin"
 DBUS="${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services"
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 DOCS="${XDG_DATA_HOME:-$HOME/.local/share}/doc/isle"
+SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
 SYSTEM=0
 
 step() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -25,6 +26,7 @@ case "${1:-}" in
         DBUS="$DESTDIR/usr/share/dbus-1/services"
         UNITS="$DESTDIR/usr/lib/systemd/user"
         DOCS="$DESTDIR/usr/share/doc/isle"
+        SHARE="$DESTDIR/usr/share"
         ;;
     *) echo "Usage: $0 [--system]" >&2; exit 2 ;;
 esac
@@ -64,6 +66,10 @@ done
 service io.github.zickrian.isle.Daemon.service "$DBUS"
 service isled.service "$UNITS"
 service isle-cosmic.service "$UNITS"
+service io.github.zickrian.isle.Settings.desktop "$SHARE/applications"
+ICON=data/isle.svg
+[ -f "$ICON" ] || ICON=packaging/windows/isle.svg
+install -Dm644 "$ICON" "$SHARE/icons/hicolor/scalable/apps/io.github.zickrian.isle.svg"
 install -Dm644 -t "$DOCS" README.md CHANGELOG.md
 [ "$SYSTEM" = 0 ] || exit 0
 

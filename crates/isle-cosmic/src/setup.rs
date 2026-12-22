@@ -68,6 +68,29 @@ pub fn undo() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Starts the island for this session, as it is after setting it up.
+pub fn start() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        systemctl(&["start", "isle-cosmic.service"]),
+        "the island isn't running, and could not be started: run isle-cosmic --setup"
+    );
+    Ok(())
+}
+
+/// What isled says for a bug report.
+pub fn report() -> String {
+    let beside = std::env::current_exe().ok().and_then(|exe| {
+        let isled = exe.parent()?.join("isled");
+        isled.exists().then_some(isled)
+    });
+    let isled = beside.unwrap_or_else(|| "isled".into());
+    let said = match Command::new(isled).arg("--report").output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Err(err) => format!("isled could not be asked: {err}\n"),
+    };
+    format!("Isle on COSMIC {}\n\n{said}", env!("CARGO_PKG_VERSION"))
+}
+
 fn systemctl(what: &[&str]) -> bool {
     Command::new("systemctl")
         .arg("--user")
