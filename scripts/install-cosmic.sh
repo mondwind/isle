@@ -88,4 +88,5 @@ else
     echo "Isle is installed; it starts with your next COSMIC session once 'systemctl --user enable isled isle-cosmic' has run."
 fi
 echo "COSMIC's own clock sits where the island hangs: take it out in Settings → Desktop → Panel → Configure panel applets."
+echo "To have the island show notifications instead of COSMIC, run: isle-cosmic --notifications isle"
 echo "For a shortcut, add one in Settings → Input Devices → Keyboard → Custom that runs: isle-cosmic --open"

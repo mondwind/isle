@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use isle_core::clock::Hours;
 use isle_core::motion::{MOTION_LEAST_MS, MOTION_MOST_MS, MOTION_MS};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,10 @@ pub struct Settings {
     pub track_peek: bool,
     /// A sound as the timer ends and a reminder comes.
     pub chimes: bool,
+    /// The volume and the brightness as they change.
+    pub replace_osd: bool,
+    /// How long an app's notification stays, in seconds.
+    pub notification_seconds: u32,
     pub alert_power: bool,
     pub alert_network: bool,
     pub alert_bluetooth: bool,
@@ -84,6 +89,8 @@ impl Default for Settings {
             album_covers: true,
             track_peek: true,
             chimes: true,
+            replace_osd: true,
+            notification_seconds: 4,
             alert_power: true,
             alert_network: true,
             alert_bluetooth: true,
@@ -128,6 +135,7 @@ impl Settings {
         self.hover_delay = self.hover_delay.clamp(60, 1000);
         self.island_motion_ms = self.island_motion_ms.clamp(MOTION_LEAST_MS, MOTION_MOST_MS);
         self.event_alert_minutes = self.event_alert_minutes.min(60);
+        self.notification_seconds = self.notification_seconds.clamp(4, 8);
         self
     }
 
@@ -146,6 +154,64 @@ impl Settings {
     }
 }
 
+/// Where COSMIC's settings are: the user's, then the system's own.
+fn cosmic_folders() -> Vec<PathBuf> {
+    let user = dirs::config_dir().map(|dir| dir.join("cosmic"));
+    let system = PathBuf::from("/usr/share/cosmic");
+    user.into_iter().chain([system]).collect()
+}
+
+/// COSMIC keeps each setting in a file of its own, its value as RON writes it.
+fn cosmic(folders: &[PathBuf], of: &str, name: &str) -> Option<String> {
+    let file = |folder: &PathBuf| folder.join(of).join("v1").join(name);
+    folders
+        .iter()
+        .find_map(|folder| std::fs::read_to_string(file(folder)).ok())
+}
+
+/// The icon theme chosen in COSMIC's settings.
+pub fn icon_theme() -> Option<String> {
+    let value = cosmic(&cosmic_folders(), "com.system76.CosmicTk", "icon_theme")?;
+    ron::from_str(&value).ok()
+}
+
+const NOTIFICATIONS: &str = "com.system76.CosmicNotifications";
+
+/// Who shows the apps' notifications, by COSMIC's own settings for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Notices {
+    /// COSMIC shows none (`max_notifications` is 0), so the island does.
+    pub isle: bool,
+    pub do_not_disturb: bool,
+}
+
+impl Notices {
+    pub fn load() -> Self {
+        Self::read(&cosmic_folders())
+    }
+
+    fn read(folders: &[PathBuf]) -> Self {
+        let value = |name: &str| cosmic(folders, NOTIFICATIONS, name);
+        Self {
+            isle: value("max_notifications").is_some_and(|most| most.trim() == "0"),
+            do_not_disturb: value("do_not_disturb").is_some_and(|on| on.trim() == "true"),
+        }
+    }
+
+    /// Has the island show them, or COSMIC again, as many at once as it comes with. COSMIC follows the file, and keeps
+    /// its list of them either way.
+    pub fn choose(isle: bool) -> anyhow::Result<()> {
+        let cosmic = dirs::config_dir().context("no home folder")?.join("cosmic");
+        let folder = cosmic.join(NOTIFICATIONS).join("v1");
+        std::fs::create_dir_all(&folder)?;
+        // Whole or not at all: COSMIC reads it as it changes. Beside the settings, not among them.
+        let new = cosmic.join(format!(".isle-{}", std::process::id()));
+        std::fs::write(&new, if isle { "0" } else { "3" })?;
+        std::fs::rename(&new, folder.join("max_notifications"))?;
+        Ok(())
+    }
+}
+
 /// What COSMIC's clock in the panel is set to (Settings → Time & Language).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CosmicClock {
@@ -158,19 +224,11 @@ pub struct CosmicClock {
 impl CosmicClock {
     /// From COSMIC's settings: the user's, else the system's, else as COSMIC comes.
     pub fn load() -> Self {
-        let user = dirs::config_dir().map(|dir| dir.join("cosmic"));
-        let system = PathBuf::from("/usr/share/cosmic");
-        Self::read(&user.into_iter().chain([system]).collect::<Vec<_>>())
+        Self::read(&cosmic_folders())
     }
 
-    /// COSMIC keeps each setting in a file of its own, its value as RON writes it.
     fn read(folders: &[PathBuf]) -> Self {
-        let value = |name: &str| {
-            folders.iter().find_map(|folder| {
-                let file = folder.join("com.system76.CosmicAppletTime/v1").join(name);
-                std::fs::read_to_string(file).ok()
-            })
-        };
+        let value = |name: &str| cosmic(folders, "com.system76.CosmicAppletTime", name);
         let on = |name: &str| value(name).is_some_and(|text| text.trim() == "true");
         Self {
             military: on("military_time"),
@@ -207,6 +265,21 @@ mod tests {
         assert_eq!(settings.hover_delay, 60);
         assert_eq!(settings.island_motion_ms, MOTION_LEAST_MS);
         assert_eq!(settings.event_alert_minutes, 60);
+    }
+
+    #[test]
+    fn the_island_shows_notifications_where_cosmic_shows_none() {
+        let dir = std::env::temp_dir().join(format!("isle-cosmic-notices-{}", std::process::id()));
+        let folder = dir.join(NOTIFICATIONS).join("v1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let read = || Notices::read(std::slice::from_ref(&dir));
+        assert_eq!(read(), Notices::default());
+        std::fs::write(folder.join("max_notifications"), "3").unwrap();
+        assert!(!read().isle);
+        std::fs::write(folder.join("max_notifications"), "0\n").unwrap();
+        std::fs::write(folder.join("do_not_disturb"), "true").unwrap();
+        assert!(read().isle && read().do_not_disturb);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

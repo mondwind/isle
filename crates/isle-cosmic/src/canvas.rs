@@ -259,24 +259,7 @@ impl Art {
     fn icon(&mut self, name: &'static str, side: u32) -> Option<Rc<Pixmap>> {
         self.icons
             .entry((name, side))
-            .or_insert_with(|| {
-                let svg = crate::icons::svg(name)?;
-                let tree = resvg::usvg::Tree::from_str(
-                    svg,
-                    &resvg::usvg::Options::default(),
-                    &resvg::usvg::Resolvers::default(),
-                )
-                .ok()?;
-                let mut pixmap = Pixmap::new(side, side)?;
-                let size = tree.size();
-                let scale = side as f32 / size.width().max(size.height());
-                resvg::render(
-                    &tree,
-                    Transform::from_scale(scale, scale),
-                    &mut pixmap.as_mut(),
-                );
-                Some(Rc::new(pixmap))
-            })
+            .or_insert_with(|| crate::pictures::drawn(crate::icons::svg(name)?, side).map(Rc::new))
             .clone()
     }
 
@@ -289,7 +272,7 @@ impl Art {
         if self.covers.len() >= COVERS_KEPT {
             self.covers.clear();
         }
-        let cover = read_square(path, side).map(Rc::new);
+        let cover = crate::pictures::square(path, side).map(Rc::new);
         self.covers.insert(key, cover.clone());
         cover
     }
@@ -303,37 +286,6 @@ fn locale() -> String {
         .and_then(|value| value.split(['.', '@']).next().map(|l| l.replace('_', "-")))
         .filter(|value| value != "C" && value != "POSIX")
         .unwrap_or_else(|| "en-US".into())
-}
-
-/// A cover's file is at most this large, and its picture this many pixels a side: what a player hands over is not
-/// Isle's to trust.
-const COVER_BYTES: u64 = 16 * 1024 * 1024;
-const COVER_SIDE: u32 = 8192;
-
-fn read_square(path: &Path, side: u32) -> Option<Pixmap> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > COVER_BYTES {
-        return None;
-    }
-    let mut reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(COVER_SIDE);
-    limits.max_image_height = Some(COVER_SIDE);
-    reader.limits(limits);
-    let picture = reader
-        .decode()
-        .ok()?
-        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
-        .into_rgba8();
-    let mut pixmap = Pixmap::new(side, side)?;
-    for (to, from) in pixmap.pixels_mut().iter_mut().zip(picture.pixels()) {
-        let [r, g, b, a] = from.0;
-        *to = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
-    }
-    Some(pixmap)
 }
 
 /// What a press on a part of the island asks for, and where it is.
@@ -514,16 +466,22 @@ impl<A> Canvas<'_, A> {
         let Some(cover) = self.art.cover(path, side) else {
             return false;
         };
+        self.picture(&cover, rect, radius);
+        true
+    }
+
+    /// `picture`, a square, in `rect`.
+    pub fn picture(&mut self, picture: &Pixmap, rect: Rect, radius: f32) {
         let rect = Rect {
             x: self.snap(rect.x),
             y: self.snap(rect.y),
             ..rect
         };
         if let Some(path) = rounded(rect, radius) {
-            let share = rect.w / side as f32;
+            let share = rect.w / picture.width() as f32;
             let paint = Paint {
                 shader: Pattern::new(
-                    cover.as_ref().as_ref(),
+                    picture.as_ref(),
                     SpreadMode::Pad,
                     FilterQuality::Bilinear,
                     self.alpha,
@@ -536,7 +494,6 @@ impl<A> Canvas<'_, A> {
             self.layer
                 .fill_path(&path, &paint, FillRule::Winding, at, None);
         }
-        true
     }
 
     /// How wide `text` is.

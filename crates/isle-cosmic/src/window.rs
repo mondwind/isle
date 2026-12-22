@@ -148,6 +148,9 @@ pub fn run() -> anyhow::Result<()> {
     }
 }
 
+/// A frame the display hasn't taken after this long is one it won't: the island is out of sight.
+const UNSEEN_AFTER: Duration = Duration::from_millis(400);
+
 /// The island's surface and what goes with it.
 struct Surface {
     layer: LayerSurface,
@@ -164,6 +167,8 @@ struct Surface {
     keyboard: Keyboard,
     /// A frame is on its way to the display; the next waits for it. None comes while the island is out of sight.
     waits: bool,
+    /// Since when it waits.
+    since: Instant,
 }
 
 /// A buffer, and what of it isn't see-through.
@@ -253,6 +258,7 @@ impl Window {
             input: None,
             keyboard: Keyboard::None,
             waits: false,
+            since: Instant::now(),
         });
     }
 
@@ -278,10 +284,19 @@ impl Window {
             self.open_surface();
         }
         let waits = self.surface.as_ref().is_none_or(|s| !s.ready || s.waits);
+        // Nobody sees what no display takes.
+        let out = self
+            .surface
+            .as_ref()
+            .filter(|s| s.waits)
+            .map(|s| s.since + UNSEEN_AFTER);
+        self.island
+            .cover(out.is_some_and(|at| at <= now.steady), &now);
         let due = self.next.is_none_or(|at| at <= now.steady);
         self.stale |= due;
         if waits {
-            self.next = self.island.due(&now);
+            let out = out.filter(|at| *at > now.steady);
+            self.next = self.island.due(&now).into_iter().chain(out).min();
         } else if self.stale {
             self.next = self.draw(&now);
         }
@@ -364,6 +379,7 @@ impl Window {
         }
         wl.frame(&self.qh, FrameCallbackData(wl.clone()));
         surface.waits = true;
+        surface.since = now.steady;
         surface.layer.commit();
         // COSMIC answers for a window it shows, not for one still to come.
         if surface.overlap.is_none()

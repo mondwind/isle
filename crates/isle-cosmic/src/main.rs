@@ -9,22 +9,28 @@ mod bus;
 mod canvas;
 mod icons;
 mod island;
+mod levels;
 mod model;
+mod notes;
 mod overlap;
 mod pages;
+mod pictures;
 mod settings;
 mod window;
 
 const HELP: &str = "\
 Isle's island on the COSMIC desktop.
 
-Usage: isle-cosmic [--open [PAGE] | --version | --help]
+Usage: isle-cosmic [--open [PAGE] | --notifications isle|cosmic | --version | --help]
 
 Without an option it shows the island, until the session ends.
 
   --open [PAGE]  opens the island that runs, with the keyboard in it, or closes
                  it when it is open there: home, music, timer, reminders,
                  calendar or devices. For a shortcut in COSMIC Settings.
+  --notifications isle|cosmic
+                 who shows the apps' notifications as they come: the island, or
+                 COSMIC as before. COSMIC lists them in its panel either way.
   --version      says which Isle this is
   --help         says this
 ";
@@ -37,6 +43,8 @@ fn main() -> anyhow::Result<()> {
         [] => window::run(),
         ["--open"] => bus::toggle(""),
         ["--open", page] => bus::toggle(page),
+        ["--notifications", "isle"] => settings::Notices::choose(true),
+        ["--notifications", "cosmic"] => settings::Notices::choose(false),
         ["--version"] => {
             println!("isle-cosmic {}", env!("CARGO_PKG_VERSION"));
             Ok(())

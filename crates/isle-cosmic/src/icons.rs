@@ -59,6 +59,12 @@ icons! {
     "tablet-symbolic"
     "laptop-symbolic"
     "speaker-device-symbolic"
+    "speaker-0-symbolic"
+    "speaker-off-symbolic"
+    "speaker-wave-1-symbolic"
+    "speaker-wave-2-symbolic"
+    "speaker-wave-3-symbolic"
+    "sun-symbolic"
     "warning-symbolic"
     "update-symbolic"
 }

@@ -39,6 +39,12 @@ pub enum Said {
     Property(String, String, String),
     PhaseFinished(String, String),
     System(String),
+    /// The volume or the brightness changed.
+    Level(isle_core::osd::Reading),
+    /// An app's notification, where the island shows them.
+    Note(crate::notes::Note),
+    /// It was read elsewhere, or its app took it back.
+    NoteGone(u32),
     /// Open on a page ("" for the usual one), or close if it is open there.
     Toggle(String),
 }
@@ -100,6 +106,19 @@ pub fn start(said: Sender<Said>) -> anyhow::Result<Bus> {
                 match connect(said.clone()).await {
                     Ok(bus) => {
                         ready.send(Ok(())).ok();
+                        // Each without the other, and the island without either.
+                        let levels = crate::levels::follow(bus.clone(), said.clone());
+                        tokio::spawn(async move {
+                            if let Err(err) = levels.await {
+                                warn!("the volume and the brightness can't be shown: {err:#}");
+                            }
+                        });
+                        let notes = crate::notes::follow(said.clone());
+                        tokio::spawn(async move {
+                            if let Err(err) = notes.await {
+                                warn!("notifications can't be shown: {err:#}");
+                            }
+                        });
                         if let Err(err) = run(&bus, &said, calls).await {
                             warn!("the session bus went away: {err}");
                         }

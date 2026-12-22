@@ -16,12 +16,12 @@ use isle_core::{motion, timer};
 use jiff::ZonedDateTime;
 use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
 
-use crate::alerts::{self, Alert, Kind};
+use crate::alerts::{self, Alert, Kind, Moving};
 use crate::bus::{Body, Call, Said};
 use crate::canvas::{Art, Canvas, Rect, Target, WHITE, figures, style};
 use crate::model::{Model, SystemEvent};
 use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
-use crate::settings::{CosmicClock, OpenOn, Settings, Shape};
+use crate::settings::{CosmicClock, Notices, OpenOn, Settings, Shape};
 
 /// The window, always this large: the island grows in it, so nothing is laid out by COSMIC while it moves.
 pub const WIDTH: f32 = 800.0;
@@ -193,6 +193,8 @@ struct Shown {
     /// What is left of it while it is held, or while nobody is there to see it.
     left: Duration,
     width: f32,
+    /// The bar of one that has a level.
+    moving: Option<Moving>,
 }
 
 struct Springs {
@@ -280,6 +282,10 @@ pub struct Island {
     picked: Option<(Page, Instant)>,
     /// Nobody has touched the computer for a while.
     idle: bool,
+    /// A fullscreen window is over the island.
+    covered: bool,
+    /// Whether Do Not Disturb is on, asked as it matters: nothing has to be told as it changes.
+    quiet: fn() -> bool,
     calls: Vec<Call>,
     chime: bool,
     layer: Option<Pixmap>,
@@ -319,6 +325,8 @@ impl Island {
             seeking: None,
             picked: None,
             idle: false,
+            covered: false,
+            quiet: || Notices::load().do_not_disturb,
             calls: Vec::new(),
             chime: false,
             layer: None,
@@ -438,6 +446,13 @@ impl Island {
                 }
                 Err(err) => log::warn!("isled sent an event Isle can't read: {err}"),
             },
+            Said::Level(reading) => {
+                if self.settings.replace_osd {
+                    self.say(alerts::of_level(reading), now);
+                }
+            }
+            Said::Note(note) => self.say(alerts::of_note(note, &self.settings), now),
+            Said::NoteGone(id) => self.note_gone(id, now),
             Said::Toggle(page) => self.toggle(Page::from_id(&page), now),
         }
         self.tick(now);
@@ -480,6 +495,12 @@ impl Island {
 
     /// Says `alert` now, or after those before it.
     fn say(&mut self, alert: Alert, now: &Now) {
+        if alert.disturbs() && (self.quiet)() {
+            return;
+        }
+        if alert.passes() && (self.covered || self.view() == View::Open) {
+            return;
+        }
         if let Some(shown) = self
             .alert
             .as_mut()
@@ -488,17 +509,58 @@ impl Island {
             self.chime |= alert.chime;
             shown.left = alert.length;
             shown.until = shown.until.map(|_| now.steady + alert.length);
+            // The volume turning into the brightness is a new one.
+            let same = shown.alert.title == alert.title;
+            shown.moving = alert.level.as_ref().map(|reading| {
+                Moving::towards(reading, shown.moving.as_ref().filter(|_| same), now.steady)
+            });
             shown.alert = alert;
             shown.width = 0.0;
             return;
         }
         self.waiting.retain(|waiting| waiting.kind != alert.kind);
-        self.waiting.push_back(alert);
+        if alert.instant {
+            // What it takes the place of comes again after it, but doesn't sound again.
+            if let Some(mut shown) = self.alert.take().map(|shown| shown.alert)
+                && !shown.passes()
+            {
+                shown.chime = false;
+                self.waiting.push_front(shown);
+            }
+            self.waiting.push_front(alert);
+        } else {
+            self.waiting.push_back(alert);
+            self.gather();
+        }
         self.next_alert(now);
     }
 
+    /// Many notifications waiting (a long film) come as one.
+    fn gather(&mut self) {
+        let ids = |alert: &Alert| match &alert.kind {
+            Kind::Note(id) if !alert.instant => vec![*id],
+            Kind::Notes(ids) => ids.clone(),
+            _ => Vec::new(),
+        };
+        let mut all: Vec<u32> = self.waiting.iter().flat_map(ids).collect();
+        let gathered = self
+            .waiting
+            .iter()
+            .any(|alert| matches!(alert.kind, Kind::Notes(_)));
+        if all.len() <= alerts::NOTES_WAITING && !gathered {
+            return;
+        }
+        all.sort_unstable();
+        all.dedup();
+        self.waiting.retain(|alert| ids(alert).is_empty());
+        if !all.is_empty() {
+            self.waiting
+                .push_back(alerts::of_notes(all, &self.settings));
+        }
+    }
+
     fn next_alert(&mut self, now: &Now) {
-        if self.view() == View::Open || self.alert.is_some() {
+        if self.view() == View::Open || self.alert.is_some() || self.covered {
             return;
         }
         let Some(alert) = self.waiting.pop_front() else {
@@ -510,9 +572,49 @@ impl Island {
             until: (!held).then(|| now.steady + alert.length),
             left: alert.length,
             width: 0.0,
+            moving: alert
+                .level
+                .as_ref()
+                .map(|reading| Moving::towards(reading, None, now.steady)),
             alert,
         });
         self.show(View::Alert, true, now);
+    }
+
+    /// Whether the island is out of sight, under a fullscreen window. What would be said waits for it to be back, and
+    /// what was on show starts over; a level is stale by then.
+    pub fn cover(&mut self, covered: bool, now: &Now) {
+        if self.covered == covered {
+            return;
+        }
+        self.covered = covered;
+        if !covered {
+            if self.alert.is_some() {
+                self.resume_alert(now);
+            } else {
+                self.next_alert(now);
+            }
+        } else if let Some(shown) = &mut self.alert {
+            if shown.alert.passes() {
+                self.alert_over(now);
+            } else {
+                shown.until = None;
+                shown.left = shown.alert.length;
+            }
+        }
+    }
+
+    /// A notification that needs no showing any more.
+    fn note_gone(&mut self, id: u32, now: &Now) {
+        self.take_back(&Kind::Note(id), now);
+        for alert in &mut self.waiting {
+            if let Kind::Notes(ids) = &mut alert.kind {
+                ids.retain(|waiting| *waiting != id);
+                *alert = alerts::of_notes(std::mem::take(ids), &self.settings);
+            }
+        }
+        self.waiting
+            .retain(|alert| !matches!(&alert.kind, Kind::Notes(ids) if ids.is_empty()));
     }
 
     fn take_back(&mut self, kind: &Kind, now: &Now) {
@@ -651,12 +753,8 @@ impl Island {
         if came {
             self.closes = None;
             if self.view() != View::Open && self.settings.open_on == OpenOn::Hover {
-                // An alert with a button is held to be read and pressed, not opened.
-                let asks = self
-                    .alert
-                    .as_ref()
-                    .is_some_and(|shown| shown.alert.button.is_some());
-                if !asks {
+                let held = self.alert.as_ref().is_some_and(|s| s.alert.holds());
+                if !held {
                     self.opens =
                         Some(now.steady + Duration::from_millis(self.settings.hover_delay));
                 }
@@ -682,10 +780,12 @@ impl Island {
     /// Nothing holds the alert any more: its time goes on.
     fn resume_alert(&mut self, now: &Now) {
         let (idle, pointed) = (self.idle, self.pointer.is_some());
+        let covered = self.covered;
         if let Some(shown) = &mut self.alert
             && shown.until.is_none()
             && !pointed
             && !(shown.alert.sticky && idle)
+            && !covered
         {
             let left = if shown.alert.sticky {
                 shown.left
@@ -724,6 +824,14 @@ impl Island {
                 match (hit, view) {
                     (Some(action), _) => self.act(action, now),
                     (None, View::Open) => self.ui.focus = None,
+                    // Read: what it is about is in COSMIC's list.
+                    (None, View::Alert)
+                        if self.alert.as_ref().is_some_and(|s| {
+                            matches!(s.alert.kind, Kind::Note(_) | Kind::Notes(_))
+                        }) =>
+                    {
+                        self.alert_over(now);
+                    }
                     (None, _) => self.open(None, false, now),
                 }
             }
@@ -1187,7 +1295,12 @@ impl Island {
         let frame = moves
             || self.turning.is_some()
             || self.views.end() > now.steady
-            || self.lyrics_slide(now);
+            || self.lyrics_slide(now)
+            || self
+                .alert
+                .as_ref()
+                .and_then(|shown| shown.moving.as_ref())
+                .is_some_and(|moving| !moving.done(now.steady));
         (bounds, self.wakes(now, frame, true))
     }
 
@@ -1317,7 +1430,10 @@ impl Island {
                         shown.width,
                         alerts::HEIGHT,
                     );
-                    with_cx(self, now, |_, cx| alerts::draw(c, cx, &shown.alert, area));
+                    let moving = shown.moving.as_ref();
+                    with_cx(self, now, |at, cx| {
+                        alerts::draw(c, cx, &shown.alert, moving, area, at)
+                    });
                     self.alert = Some(shown);
                 }
             }
@@ -1548,6 +1664,7 @@ fn path(outline: &Outline) -> Option<tiny_skia::Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes::Note;
 
     /// 22 December 2026, 18:06, a Tuesday.
     fn at(ms: u64) -> Now {
@@ -1578,6 +1695,7 @@ mod tests {
             first_weekday: 1,
         };
         let mut island = Island::new(settings, cosmic, &now);
+        island.quiet = || false;
         island.hear(Said::Service(true), &now);
         let ms = now.ms();
         told(
@@ -1868,6 +1986,141 @@ mod tests {
         island.point(None, &at(7300));
         island.tick(&at(7700));
         assert_eq!(island.view(), View::Closed);
+    }
+
+    fn note(id: u32, title: &str) -> Said {
+        let mut face = Pixmap::new(60, 60).unwrap();
+        face.fill(tiny_skia::Color::from_rgba8(230, 120, 60, 255));
+        Said::Note(Note {
+            id,
+            title: title.into(),
+            body: "Dinner at 8, and then the film?".into(),
+            picture: Some(std::sync::Arc::new(face)),
+            ..Note::default()
+        })
+    }
+
+    fn volume(level: f32) -> Said {
+        Said::Level(isle_core::osd::volume(level, false, "Speakers"))
+    }
+
+    fn title(island: &Island) -> Option<&str> {
+        island.alert.as_ref().map(|s| s.alert.title.as_str())
+    }
+
+    #[test]
+    fn a_level_takes_the_place_of_what_is_said() {
+        let mut island = island(Settings::default());
+        island.hear(note(1, "Mo"), &at(0));
+        settle(&mut island, 0, "alert-note");
+        island.hear(volume(0.4), &at(1000));
+        assert_eq!(title(&island), Some("Volume"));
+        let ms = settle(&mut island, 1000, "alert-volume");
+        let width = island.springs.width.value;
+        // Louder: the same one goes on, no wider, for as long again.
+        island.hear(volume(1.0), &at(ms));
+        settle(&mut island, ms, "alert-volume-full");
+        assert_eq!(island.springs.width.value, width);
+        island.tick(&at(ms + 1499));
+        assert_eq!(title(&island), Some("Volume"));
+        // The notification comes back after it.
+        island.tick(&at(ms + 1500));
+        assert_eq!(title(&island), Some("Mo"));
+        island.hear(Said::Level(isle_core::osd::brightness(55)), &at(ms + 1600));
+        settle(&mut island, ms + 1600, "alert-brightness");
+        // Open, it is dropped.
+        island.hear(Said::Toggle("home".into()), &at(ms + 1700));
+        island.hear(volume(0.2), &at(ms + 1800));
+        island.hear(Said::Toggle(String::new()), &at(ms + 1900));
+        assert_ne!(title(&island), Some("Volume"));
+    }
+
+    #[test]
+    fn a_level_can_stay_with_cosmic() {
+        let mut island = island(Settings {
+            replace_osd: false,
+            ..Settings::default()
+        });
+        island.hear(volume(0.4), &at(0));
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn notifications_wait_under_a_fullscreen_window_and_come_as_one() {
+        let mut island = island(Settings::default());
+        island.hear(note(1, "Mo"), &at(0));
+        island.cover(true, &at(400));
+        island.tick(&at(60_000));
+        assert_eq!(title(&island), Some("Mo"));
+        for id in 2..=4 {
+            island.hear(note(id, "Mo"), &at(60_000));
+        }
+        assert_eq!(island.waiting.len(), 3);
+        island.hear(note(5, "Mo"), &at(60_000));
+        island.hear(note(6, "Mo"), &at(60_000));
+        island.hear(volume(0.4), &at(60_000));
+        assert_eq!(island.waiting.len(), 1);
+        // Read elsewhere meanwhile.
+        island.hear(Said::NoteGone(5), &at(61_000));
+        island.cover(false, &at(70_000));
+        // The first has its whole time again.
+        island.tick(&at(73_999));
+        assert_eq!(title(&island), Some("Mo"));
+        island.tick(&at(74_000));
+        assert_eq!(title(&island), Some("4 new notifications"));
+        settle(&mut island, 74_000, "alert-notes");
+        for id in [2, 3, 4, 6] {
+            island.hear(Said::NoteGone(id), &at(75_000));
+        }
+        island.tick(&at(78_001));
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn a_notification_is_held_and_put_away_by_the_pointer() {
+        let mut island = island(Settings::default());
+        island.hear(note(1, "Mo"), &at(0));
+        island.point(Some((400.0, 20.0)), &at(1000));
+        island.tick(&at(30_000));
+        assert_eq!(island.view(), View::Alert);
+        island.press(Button::Left, &at(30_000));
+        assert_eq!(island.view(), View::Closed);
+        // Taken back by its app while it shows; and nobody there to see one.
+        island.point(None, &at(30_100));
+        island.hear(note(2, "Mo"), &at(31_000));
+        island.hear(Said::NoteGone(2), &at(31_100));
+        assert_eq!(island.view(), View::Closed);
+        island.rest(true, &at(32_000));
+        island.hear(note(3, "Mo"), &at(32_000));
+        island.tick(&at(90_000));
+        assert_eq!(island.view(), View::Alert);
+        island.rest(false, &at(90_000));
+        island.tick(&at(94_000));
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn do_not_disturb_lets_through_only_what_matters() {
+        let mut island = island(Settings::default());
+        island.quiet = || true;
+        island.hear(note(1, "Mo"), &at(0));
+        let power = r#"{"kind":"power","plugged":true,"percent":76}"#;
+        island.hear(Said::System(power.into()), &at(0));
+        assert_eq!(island.view(), View::Closed);
+        island.hear(volume(0.4), &at(0));
+        assert_eq!(title(&island), Some("Volume"));
+        let Said::Note(mut alarm) = note(2, "Gas alarm") else {
+            unreachable!()
+        };
+        alarm.critical = true;
+        island.hear(Said::Note(alarm), &at(100));
+        assert_eq!(title(&island), Some("Gas alarm"));
+        let low = r#"{"kind":"battery_low","percent":5}"#;
+        island.hear(Said::System(low.into()), &at(200));
+        // The volume is stale by then.
+        assert_eq!(island.waiting.len(), 1);
+        island.tick(&at(20_100));
+        assert_eq!(title(&island), Some("Low Battery"));
     }
 
     #[test]

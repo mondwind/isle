@@ -3,16 +3,20 @@
 
 //! What the island says on its own for a moment, as `docs/product-spec.md` §6 has it.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use isle_core::osd::{self, Fill, Glyph, Reading};
 use isle_core::pomodoro::{Phase, PomodoroView, Transition};
 use isle_core::timer;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
+use tiny_skia::Pixmap;
 
 use crate::bus::{Body, Call};
 use crate::canvas::{BLUE, GREEN, RED, Rect, Rgb, WHITE, figures, style};
 use crate::model::{Event, NowPlaying, Reminder, SystemEvent};
+use crate::notes::Note;
 use crate::pages::{Action, Cx, Draw, Page, music, pill};
 use crate::settings::Settings;
 
@@ -20,6 +24,10 @@ const SHORT: Duration = Duration::from_millis(2600);
 const LONG: Duration = Duration::from_secs(8);
 /// A reminder or an event stays until someone has had this long to see it.
 const STICKY: Duration = Duration::from_secs(20);
+/// A notification that isn't kept anywhere.
+const PASSING: Duration = Duration::from_millis(2500);
+/// More notifications than this waiting come as one.
+pub const NOTES_WAITING: usize = 3;
 
 pub const HEIGHT: f32 = 50.0;
 const BADGE: f32 = 30.0;
@@ -36,6 +44,11 @@ pub enum Kind {
     Timer,
     Reminder(u64),
     Event(u64),
+    /// The volume or the brightness.
+    Level,
+    Note(u32),
+    /// Notifications that waited, as one.
+    Notes(Vec<u32>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +58,10 @@ pub enum Badge {
     Device(&'static str, Option<f64>),
     /// The song's cover.
     Cover,
+    /// A notification's picture, or its app's icon.
+    Picture(Arc<Pixmap>),
+    /// The volume's speaker, its waves as loud as it is.
+    Speaker,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,10 +71,15 @@ pub struct Alert {
     pub title: String,
     pub subtitle: String,
     pub value: Option<String>,
+    pub level: Option<Reading>,
     pub button: Option<(&'static str, Call)>,
     pub length: Duration,
     /// Its time runs only while someone is at the computer.
     pub sticky: bool,
+    /// It takes the place of what is on show instead of waiting.
+    pub instant: bool,
+    /// Said even during Do Not Disturb.
+    pub urgent: bool,
     /// The page it opens.
     pub page: Page,
     /// What isled is told once it was seen.
@@ -78,13 +100,113 @@ impl Alert {
             title: title.into(),
             subtitle: subtitle.into(),
             value: None,
+            level: None,
             button: None,
             length: SHORT,
             sticky: false,
+            instant: false,
+            urgent: false,
             page: Page::Home,
             seen: None,
             chime: false,
         }
+    }
+
+    /// Stale in a moment: it is dropped where another would wait.
+    pub fn passes(&self) -> bool {
+        self.kind == Kind::Level
+    }
+
+    /// Whether Do Not Disturb keeps it away: what the apps, the computer and the calendar say, but not what the user
+    /// asked to be told or does themselves.
+    pub fn disturbs(&self) -> bool {
+        use Kind::*;
+        !self.urgent
+            && matches!(
+                self.kind,
+                Power | Network | Device(_) | Event(_) | Note(_) | Notes(_)
+            )
+    }
+
+    /// Whether the pointer resting on it holds it to be read, instead of opening the island over it.
+    pub fn holds(&self) -> bool {
+        self.button.is_some() || matches!(self.kind, Kind::Note(_) | Kind::Notes(_))
+    }
+}
+
+pub fn of_level(reading: Reading) -> Alert {
+    let badge = match reading.speaker {
+        Some(_) => Badge::Speaker,
+        None => Badge::Icon("sun-symbolic", None),
+    };
+    let mut alert = Alert::new(Kind::Level, badge, reading.title, &reading.subtitle);
+    alert.length = Duration::from_millis(osd::OSD_MS.into());
+    alert.instant = true;
+    if reading.speaker.is_some() {
+        alert.page = Page::Music;
+    }
+    alert.level = Some(reading);
+    alert
+}
+
+pub fn of_note(note: Note, settings: &Settings) -> Alert {
+    let badge = match note.picture {
+        Some(picture) => Badge::Picture(picture),
+        None => Badge::Icon("bell", note.critical.then_some(RED)),
+    };
+    let mut alert = Alert::new(Kind::Note(note.id), badge, note.title, note.body);
+    alert.length = if note.critical {
+        STICKY
+    } else if note.passing {
+        PASSING
+    } else {
+        Duration::from_secs(settings.notification_seconds.into())
+    };
+    alert.sticky = true;
+    alert.instant = note.critical;
+    alert.urgent = note.critical;
+    alert
+}
+
+/// The notifications `ids` as one, once they are too many to come one by one.
+pub fn of_notes(ids: Vec<u32>, settings: &Settings) -> Alert {
+    let title = format!("{} new notifications", ids.len());
+    let badge = Badge::Icon("bell", None);
+    let mut alert = Alert::new(Kind::Notes(ids), badge, title, "Listed in COSMIC's panel");
+    alert.length = Duration::from_secs(settings.notification_seconds.into());
+    alert.sticky = true;
+    alert
+}
+
+/// How a level on show moves: its bar, and the speaker's waves.
+#[derive(Debug, Clone)]
+pub struct Moving {
+    fill: Fill,
+    glyph: Glyph,
+}
+
+impl Moving {
+    /// Towards `reading`, from how it stood (`before`) or, just shown, from nothing.
+    pub fn towards(reading: &Reading, before: Option<&Self>, now: Instant) -> Self {
+        let speaker = reading.speaker.unwrap_or_default();
+        Self {
+            fill: Fill {
+                to: reading.level,
+                from: before.map_or(0.0, |before| before.fill.at(now)),
+                since: now,
+                fresh: before.is_none(),
+            },
+            glyph: Glyph {
+                now: speaker,
+                was: before.map_or(speaker, |before| before.glyph.now),
+                since: now,
+                fresh: before.is_none(),
+            },
+        }
+    }
+
+    pub fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.fill.since) >= osd::moves_for()
     }
 }
 
@@ -119,6 +241,7 @@ pub fn of_system(event: &SystemEvent, settings: &Settings) -> Option<Alert> {
             );
             alert.value = percent(*p);
             alert.length = LONG;
+            alert.urgent = true;
             Some(alert)
         }
         SystemEvent::BatteryFull => {
@@ -161,6 +284,7 @@ pub fn of_system(event: &SystemEvent, settings: &Settings) -> Option<Alert> {
             );
             alert.value = device.battery.and_then(percent);
             alert.length = LONG;
+            alert.urgent = true;
             alert.page = Page::Devices;
             on(settings.alert_bluetooth_battery, alert)
         }
@@ -307,6 +431,10 @@ impl Alarm<'_> {
 const TITLE: crate::canvas::Style = style(14.0, 600);
 const LINE: crate::canvas::Style = style(12.0, 400);
 const VALUE: crate::canvas::Style = figures(17.0, 600);
+const PERCENT: crate::canvas::Style = figures(12.0, 600);
+const BAR: f32 = osd::LEVEL_WIDTH as f32;
+/// Room for "100%", so the bar stands still as the figure grows.
+const PERCENT_ROOM: f32 = 34.0;
 
 /// How wide it is, all its words shown where there is room.
 pub fn width(c: &mut Draw, alert: &Alert) -> f32 {
@@ -317,21 +445,39 @@ pub fn width(c: &mut Draw, alert: &Alert) -> f32 {
     if let Some(value) = &alert.value {
         width += c.measure(value, VALUE) + 24.0;
     }
+    if alert.level.is_some() {
+        width += BAR + 8.0 + PERCENT_ROOM + 16.0;
+    }
     if let Some((button, _)) = &alert.button {
         width += c.measure(button, style(12.0, 600)) + 26.0 + 16.0;
     }
-    let least = if alert.kind == Kind::Song {
-        300.0
-    } else {
-        220.0
+    let least = match alert.kind {
+        Kind::Song => 300.0,
+        Kind::Note(_) | Kind::Notes(_) => 290.0,
+        _ => 220.0,
     };
     width.clamp(least, MOST)
 }
 
-pub fn draw(c: &mut Draw, cx: &Cx, alert: &Alert, area: Rect) {
+/// `moving`: how its level stands now, for one that has a level.
+pub fn draw(
+    c: &mut Draw,
+    cx: &Cx,
+    alert: &Alert,
+    moving: Option<&Moving>,
+    area: Rect,
+    now: Instant,
+) {
     let badge = Rect::new(area.x + PAD, area.cy() - BADGE / 2.0, BADGE, BADGE);
     match &alert.badge {
         Badge::Cover => music::cover(c, cx, badge, 7.0),
+        Badge::Picture(picture) => c.picture(picture, badge, 7.0),
+        Badge::Speaker => {
+            c.fill(badge, BADGE / 2.0, WHITE, 0.14);
+            if let Some(moving) = moving {
+                speaker(c, &moving.glyph, badge, now);
+            }
+        }
         Badge::Icon(icon, rgb) => {
             let (back, alpha) = rgb.map_or((WHITE, 0.14), |rgb| (rgb, 0.22));
             c.fill(badge, BADGE / 2.0, back, alpha);
@@ -373,6 +519,22 @@ pub fn draw(c: &mut Draw, cx: &Cx, alert: &Alert, area: Rect) {
         );
         right -= 12.0;
     }
+    if let (Some(reading), Some(moving)) = (&alert.level, moving) {
+        c.ending(&reading.text, PERCENT, right, area.cy(), WHITE, 1.0);
+        right -= PERCENT_ROOM + 8.0;
+        let bar = Rect::new(right - BAR, area.cy() - 2.5, BAR, 5.0);
+        c.fill(bar, 2.5, WHITE, 0.18);
+        let filled = BAR * moving.fill.at(now) as f32;
+        if filled > 0.5 {
+            // Never narrower than it is round.
+            let filled = Rect {
+                w: filled.max(5.0),
+                ..bar
+            };
+            c.fill(filled, 2.5, WHITE, 1.0);
+        }
+        right -= BAR + 14.0;
+    }
     if let Some(value) = &alert.value {
         right -= c.ending(value, VALUE, right, area.cy(), WHITE, 1.0) + 14.0;
     }
@@ -389,6 +551,37 @@ pub fn draw(c: &mut Draw, cx: &Cx, alert: &Alert, area: Rect) {
         WHITE,
         0.55,
     );
+}
+
+/// The speaker, slashed while muted, and a wave a third of the volume.
+fn speaker(c: &mut Draw, glyph: &Glyph, badge: Rect, now: Instant) {
+    const WAVES: [&str; 3] = [
+        "speaker-wave-1-symbolic",
+        "speaker-wave-2-symbolic",
+        "speaker-wave-3-symbolic",
+    ];
+    const SIZE: f32 = 16.0;
+    let (body, off) = glyph.bodies(now);
+    let mut part = |name: &'static str, alpha: f64, scale: f64| {
+        if alpha > 0.0 {
+            // A wave grows out from the speaker's cone, left of the middle.
+            let x = badge.cx() - 0.05 * SIZE * (1.0 - scale as f32);
+            c.icon(
+                name,
+                x,
+                badge.cy(),
+                SIZE * scale as f32,
+                WHITE,
+                alpha as f32,
+            );
+        }
+    };
+    part("speaker-0-symbolic", body, 1.0);
+    part("speaker-off-symbolic", off, 1.0);
+    for (index, name) in (0..).zip(WAVES) {
+        let (alpha, scale) = glyph.wave(index, now);
+        part(name, alpha, scale);
+    }
 }
 
 #[cfg(test)]

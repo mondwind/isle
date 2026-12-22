@@ -24,6 +24,10 @@ jiff.workspace = true
 log.workspace = true
 # Isle's icons are SVG; none of them has text or pictures in it.
 resvg = { version = "0.51", default-features = false }
+# COSMIC writes its settings and what its sound does as RON.
+ron = "0.12"
+# The pipe COSMIC's settings daemon hands over for the sound's changes comes beside a message on its socket.
+rustix = { version = "1", features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
