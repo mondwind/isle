@@ -4,6 +4,8 @@ Documentation=file://%h/.local/share/doc/isle/README.md
 # COSMIC's session alone: under GNOME the extension is the island.
 PartOf=cosmic-session.target
 After=cosmic-session.target
+# What the island knows comes from it.
+Wants=isled.service
 StartLimitIntervalSec=0
 
 [Service]

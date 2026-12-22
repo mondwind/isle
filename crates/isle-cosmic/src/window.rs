@@ -164,6 +164,8 @@ struct Surface {
     panels: HashSet<String>,
     /// A panel came after the island, so over it: the island is to be put back on top.
     raise: bool,
+    /// The one this takes the place of, there until this is drawn: the island never blinks.
+    before: Option<Box<Surface>>,
     /// Something changed since it was last drawn.
     stale: bool,
     /// When it next changes by itself.
@@ -287,6 +289,7 @@ impl Window {
             face,
             panels: HashSet::new(),
             raise: false,
+            before: None,
             stale: true,
             next: None,
             layer,
@@ -358,7 +361,18 @@ impl Window {
         let old = &mut self.surfaces[index];
         let (output, face) = (old.output.take(), Face::new(&self.settings, &Now::read()));
         let face = std::mem::replace(&mut old.face, face);
-        self.surfaces[index] = self.surface(output, face);
+        // COSMIC tells the new one of every panel there is: those the old one knew are under it now, and no reason to
+        // put yet another on top.
+        let panels = std::mem::take(&mut old.panels);
+        let new = self.surface(output, face);
+        let mut old = std::mem::replace(&mut self.surfaces[index], new);
+        let new = &mut self.surfaces[index];
+        new.panels = panels;
+        new.before = if old.buffers.is_empty() {
+            old.before.take()
+        } else {
+            Some(Box::new(old))
+        };
     }
 
     /// The copy at `index` becomes the island, which closes where it was; not while it is written in, unless
@@ -576,6 +590,7 @@ impl Window {
         surface.waits = true;
         surface.since = now.steady;
         surface.layer.commit();
+        surface.before = None;
         // COSMIC answers for a window it shows, not for one still to come.
         if surface.overlap.is_none()
             && let SurfaceKind::Wlr(shell) = surface.layer.kind()

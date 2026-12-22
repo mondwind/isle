@@ -35,8 +35,13 @@ pub fn setup() -> anyhow::Result<()> {
     let on = systemctl(&["daemon-reload"])
         && systemctl(&["enable", "--quiet", "isled.service", "isle-cosmic.service"]);
     if on && systemctl(&["--quiet", "is-active", "cosmic-session.target"]) {
+        // Started by name: D-Bus may not have noticed yet that it could start isled itself.
+        let served = systemctl(&["start", "isled.service"]);
         systemctl(&["restart", "isle-cosmic.service"]);
         println!("Isle is at the top of your screen.");
+        if !served {
+            println!("But its service didn't start. This says why: systemctl --user status isled");
+        }
     } else if on {
         println!("Isle comes with your next COSMIC session.");
     } else {
