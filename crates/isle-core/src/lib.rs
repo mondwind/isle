@@ -5,6 +5,7 @@ pub mod agents;
 pub mod app_usage;
 pub mod battery;
 pub mod calendar;
+pub mod call;
 pub mod clipboard;
 pub mod clock;
 pub mod edit;

@@ -23,8 +23,6 @@ mod bot;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod calendar;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod call;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod cava;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod clips;
@@ -91,7 +89,7 @@ mod voice;
 
 // The rules Isle's Linux front ends drawn in Rust share with Windows'.
 #[cfg_attr(not(windows), allow(unused_imports))]
-use isle_core::{clock, edit, motion, osd, shape, spring, timer};
+use isle_core::{call, clock, edit, motion, osd, shape, spring, timer};
 
 #[cfg(windows)]
 mod win;

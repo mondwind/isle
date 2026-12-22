@@ -3,6 +3,7 @@
 
 //! What isled says, as `docs/dbus-api.md` describes it. Nothing here is worked out by the island: it only reads.
 
+use crate::calls::Calls;
 use isle_core::lrc::LyricLine;
 use isle_core::pomodoro::{PomodoroConfig, PomodoroView};
 use isle_core::todo::TodoItem;
@@ -137,6 +138,8 @@ pub struct Device {
 pub struct System {
     pub battery: Option<Battery>,
     pub bluetooth: Vec<Device>,
+    /// Any app has the camera on.
+    pub camera_in_use: bool,
 }
 
 /// `System1.Event`.
@@ -276,10 +279,12 @@ pub struct Code {
 }
 
 /// All of it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Model {
     /// Whether isled is there.
     pub service: bool,
+    /// The call under way, which the island finds itself.
+    pub call: Calls,
     pub playing: NowPlaying,
     pub lyrics: Lyrics,
     pub timer: Option<PomodoroView>,

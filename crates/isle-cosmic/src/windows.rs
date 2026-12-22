@@ -15,6 +15,7 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_tople
     self, ExtForeignToplevelListV1,
 };
 
+use crate::calls::Win;
 use crate::protocols::toplevel_info::zcosmic_toplevel_handle_v1::{
     self, State, ZcosmicToplevelHandleV1,
 };
@@ -26,7 +27,11 @@ struct Other {
     handle: ExtForeignToplevelHandleV1,
     cosmic: Option<ZcosmicToplevelHandleV1>,
     app: String,
+    title: String,
     front: bool,
+    id: isize,
+    /// Which came to the front when: the later, the larger.
+    used: u64,
 }
 
 /// Every window there is; none on a desktop that tells of none.
@@ -35,6 +40,8 @@ pub struct Windows {
     info: Option<ZcosmicToplevelInfoV1>,
     manager: Option<ZcosmicToplevelManagerV1>,
     all: Vec<Other>,
+    /// How many windows came, and came to the front.
+    count: u64,
 }
 
 impl Windows {
@@ -49,6 +56,7 @@ impl Windows {
             manager: globals.bind(qh, 1..=4, Extra).ok(),
             info,
             all: Vec::new(),
+            count: 0,
         }
     }
 
@@ -70,6 +78,36 @@ impl Windows {
         if let Some(handle) = window.and_then(|other| other.cosmic.as_ref()) {
             manager.activate(handle, seat);
         }
+    }
+
+    /// Every window, the one used last first.
+    pub fn list(&self) -> Vec<Win> {
+        let mut all: Vec<&Other> = self.all.iter().collect();
+        all.sort_by_key(|other| std::cmp::Reverse(other.used));
+        let win = |other: &Other| Win {
+            id: other.id,
+            app: other.app.clone(),
+            title: other.title.clone(),
+            front: other.front,
+        };
+        all.into_iter().map(win).collect()
+    }
+
+    /// Brings the window `list` calls `id` to the front.
+    pub fn show(&self, id: isize, seat: &WlSeat) {
+        let window = self.all.iter().find(|other| other.id == id);
+        if let (Some(manager), Some(handle)) = (
+            &self.manager,
+            window.and_then(|other| other.cosmic.as_ref()),
+        ) {
+            manager.activate(handle, seat);
+        }
+    }
+
+    /// Its handle, for a picture of it.
+    pub fn handle(&self, id: isize) -> Option<&ExtForeignToplevelHandleV1> {
+        let window = self.all.iter().find(|other| other.id == id);
+        window.map(|other| &other.handle)
     }
 
     /// Gives the window in front the keyboard.
@@ -107,11 +145,15 @@ impl Dispatch2<ExtForeignToplevelListV1, Window> for Extra {
             let windows = &mut window.windows;
             let cosmic =
                 (windows.info.as_ref()).map(|info| info.get_cosmic_toplevel(&toplevel, qh, Extra));
+            windows.count += 1;
             windows.all.push(Other {
                 handle: toplevel,
                 cosmic,
                 app: String::new(),
+                title: String::new(),
                 front: false,
+                id: windows.count as isize,
+                used: 0,
             });
         }
     }
@@ -137,6 +179,13 @@ impl Dispatch2<ExtForeignToplevelHandleV1, Window> for Extra {
                 if let Some(other) = windows.of(handle) {
                     other.app = app_id;
                 }
+            }
+            // Titles change often, and only calls look at them.
+            Event::Title { title } => {
+                if let Some(other) = windows.of(handle) {
+                    other.title = title;
+                }
+                return window.listed();
             }
             Event::Closed => {
                 if let Some(cosmic) = windows.of(handle).and_then(|other| other.cosmic.take()) {
@@ -165,9 +214,13 @@ impl Dispatch2<ZcosmicToplevelHandleV1, Window> for Extra {
         };
         let front = (state.as_chunks::<4>().0.iter())
             .any(|state| u32::from_ne_bytes(*state) == State::Activated as u32);
-        let other =
-            (window.windows.all.iter_mut()).find(|other| other.cosmic.as_ref() == Some(handle));
+        let windows = &mut window.windows;
+        let other = (windows.all.iter_mut()).find(|other| other.cosmic.as_ref() == Some(handle));
         if let Some(other) = other {
+            if front && !other.front {
+                windows.count += 1;
+                other.used = windows.count;
+            }
             other.front = front;
             window.fronted();
         }

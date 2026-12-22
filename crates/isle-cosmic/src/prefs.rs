@@ -525,6 +525,11 @@ impl Prefs {
                 title: "Behaviour",
                 note: "",
                 rows: vec![
+                    self.switch(
+                        "privacy-indicators",
+                        "Privacy indicators",
+                        "Dots while the camera or the microphone is in use",
+                    ),
                     self.choice(
                         "open-on",
                         "Open",
@@ -687,6 +692,23 @@ impl Prefs {
                         "Bluetooth batteries",
                         "When a device\u{2019}s battery runs low",
                     ),
+                ],
+            },
+            Group {
+                title: "Calls",
+                note: "Found by which app holds the microphone. Nothing is recorded.",
+                rows: vec![
+                    self.switch(
+                        "call-activity",
+                        "Show calls",
+                        "Their length, mute and a way back, in the island",
+                    ),
+                    self.switch(
+                        "call-preview",
+                        "Preview",
+                        "The call\u{2019}s window, live on the Call page",
+                    )
+                    .when(set.call_activity),
                 ],
             },
             Group {

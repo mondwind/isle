@@ -103,7 +103,7 @@ pub fn draw(c: &mut Draw, cx: &mut Cx, area: Rect) {
                 Page::Apps => used(c, cx, body),
                 Page::Devices => devices(c, cx, body),
                 Page::Usage => limits(c, cx, body),
-                Page::Home | Page::Calendar | Page::Shelf => {}
+                Page::Call | Page::Home | Page::Calendar | Page::Shelf => {}
             }
         }
     }

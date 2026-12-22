@@ -19,6 +19,7 @@ use zbus::proxy::CacheProperties;
 use zbus::{Connection, MatchRule, Message, MessageStream, interface, message};
 
 use crate::clipboard::Copied;
+use crate::mics::Mics;
 
 const DAEMON: &str = "io.github.zickrian.isle.Daemon";
 const DAEMON_PATH: &str = "/io/github/zickrian/isle/Daemon";
@@ -43,6 +44,8 @@ const OWN_PATH: &str = "/io/github/zickrian/isle/Cosmic";
 /// What reaches the island.
 #[derive(Debug, Clone)]
 pub enum Said {
+    /// Who holds the microphone, and whether it is muted.
+    Mics(Mics),
     /// isled is there (its properties follow), or gone.
     Service(bool),
     /// A property: its interface (the last part), its name and its JSON.

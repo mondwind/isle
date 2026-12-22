@@ -21,6 +21,7 @@ use tiny_skia::{
 pub type Rgb = [f32; 3];
 
 pub const WHITE: Rgb = [1.0, 1.0, 1.0];
+pub const BLACK: Rgb = [0.0, 0.0, 0.0];
 /// palette.js's.
 pub const GREEN: Rgb = [0.188, 0.820, 0.345];
 pub const RED: Rgb = [1.0, 0.271, 0.227];

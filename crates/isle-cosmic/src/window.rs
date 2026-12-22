@@ -5,6 +5,7 @@
 //! round it. Only the island itself takes the pointer; everything beside it goes to what is behind.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -44,6 +45,9 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
     self, ExtIdleNotificationV1,
 };
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
+use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1;
+use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     Shape as Cursor, WpCursorShapeDeviceV1,
 };
@@ -59,10 +63,12 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer a
 
 use crate::bus::{self, Bus, Said};
 use crate::canvas::Rect;
+use crate::capture::Capture;
 use crate::clipboard::{Clipboard, is_terminal};
 use crate::drag::Drags;
 use crate::files;
 use crate::island::{Button, Face, HEIGHT, Island, Key, Keyboard, Now, Over, View, WIDTH, Want};
+use crate::mics;
 use crate::overlap::zcosmic_overlap_notification_v1::{self, ZcosmicOverlapNotificationV1};
 use crate::overlap::zcosmic_overlap_notify_v1::ZcosmicOverlapNotifyV1;
 use crate::protocols::toplevel_info::zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1;
@@ -106,12 +112,14 @@ pub fn run() -> anyhow::Result<()> {
     let idle = globals.bind(&qh, 1..=1, Extra).ok();
     let overlaps = globals.bind(&qh, 1..=1, Extra).ok();
     let windows = Windows::new(&globals, &qh);
+    let capture = Capture::new(&globals, &qh);
     let cursors = CursorShapeManager::bind(&globals, &qh).ok();
 
     let (said, heard) = channel();
     let bus = bus::start(said.clone())?;
     let clipboard = Clipboard::new(&globals, &qh, said.clone());
     let drags = Drags::new(&globals, &qh);
+    mics::start(said.clone());
     events
         .handle()
         .insert_source(heard, |event, (), window: &mut Window| {
@@ -148,6 +156,7 @@ pub fn run() -> anyhow::Result<()> {
         idle: None,
         away: None,
         windows,
+        capture,
         clipboard,
         typed_into: false,
         xdg: XdgShell::bind(&globals, &qh).ok(),
@@ -264,6 +273,7 @@ pub struct Window {
     /// Tells once nobody has been there for minutes.
     away: Option<ExtIdleNotificationV1>,
     pub windows: Windows,
+    pub capture: Capture,
     pub clipboard: Clipboard,
     pub drags: Drags,
     said: Sender<Said>,
@@ -549,7 +559,10 @@ impl Window {
             }
             next = next.into_iter().chain(self.surfaces[index].next).min();
         }
-        self.next = next.into_iter().chain(probe).min();
+        (self.capture).follow(self.island.watches(), &self.windows, &self.qh);
+        self.capture.turn(now.steady, &self.shm, &self.qh);
+        let picture = self.capture.due();
+        self.next = next.into_iter().chain(probe).chain(picture).min();
         self.draw_dialog();
         self.keyboard_mode();
         self.point();
@@ -713,6 +726,12 @@ impl Window {
             Want::Open(uri) => files::open(&uri),
             Want::Drag(uri) => self.drag_out(uri),
             Want::Settings => self.open_dialog(),
+            Want::Show(id) => {
+                if let Some(seat) = self.seats.seats().next() {
+                    self.windows.show(id, &seat);
+                }
+            }
+            Want::Mute(on) => mics::mute(on),
         }
     }
 
@@ -783,6 +802,23 @@ impl Window {
     /// Another window may be in front now.
     pub fn fronted(&mut self) {
         self.island.front(self.windows.front(), &Now::read());
+        self.listed();
+    }
+
+    /// A window came, went, or goes by another name.
+    pub fn listed(&mut self) {
+        self.island.windows(self.windows.list(), &Now::read());
+    }
+
+    /// The call's window looks like this now.
+    pub fn pictured(&mut self, picture: Option<Arc<tiny_skia::Pixmap>>) {
+        self.island.pictured(picture);
+        self.changed();
+    }
+
+    /// The scale of the display the island is on.
+    pub fn scale(&self) -> f32 {
+        self.surfaces.get(self.home).map_or(1.0, |s| s.scale)
     }
 
     /// The pointer's shape, as what is under it asks.
@@ -1320,6 +1356,9 @@ macro_rules! silent {
 }
 
 silent!(
+    ExtForeignToplevelImageCaptureSourceManagerV1,
+    ExtImageCaptureSourceV1,
+    ExtImageCopyCaptureManagerV1,
     WpFractionalScaleManagerV1,
     WpViewporter,
     WpViewport,

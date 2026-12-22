@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 zickrian
 
+//! Which use of the microphone is a call, and which window it is in: GNOME's `call.js` and `callServices.js`, for the
+//! islands that aren't JavaScript.
+
 /// The microphone must be held this long to count: sites open it briefly to ask for permission (START_DELAY_MS).
 pub const START_DELAY_MS: i64 = 2000;
 /// Held by no call yet known (a browser whose call's page may still come): looked at again this often

@@ -7,13 +7,16 @@
 mod alerts;
 mod apps;
 mod bus;
+mod calls;
 mod canvas;
+mod capture;
 mod clipboard;
 mod drag;
 mod files;
 mod icons;
 mod island;
 mod levels;
+mod mics;
 mod model;
 mod notes;
 mod overlap;

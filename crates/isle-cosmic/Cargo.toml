@@ -24,6 +24,8 @@ jiff.workspace = true
 log.workspace = true
 # A file's thumbnail is found by the MD5 of its address, as every desktop keeps them.
 md5 = "0.8"
+# Who holds the microphone, and muting it: PulseAudio's protocol, which PipeWire speaks too.
+pulseaudio = "0.3"
 # Isle's icons are SVG; none of them has text or pictures in it.
 resvg = { version = "0.51", default-features = false }
 # COSMIC writes its settings and what its sound does as RON.

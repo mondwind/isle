@@ -5,6 +5,7 @@
 
 pub mod apps;
 pub mod calendar;
+pub mod call;
 pub mod devices;
 pub mod home;
 pub mod music;
@@ -34,6 +35,8 @@ use crate::settings::Settings;
 /// In the order of their tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
+    /// Only during a call.
+    Call,
     Home,
     Music,
     Notifications,
@@ -47,6 +50,7 @@ pub enum Page {
 }
 
 impl Page {
+    /// Those that are always there.
     pub const ALL: [Page; 10] = [
         Page::Home,
         Page::Music,
@@ -63,6 +67,7 @@ impl Page {
     /// The GNOME extension's name for it, in settings and in `--open`.
     pub fn id(self) -> &'static str {
         match self {
+            Page::Call => "call",
             Page::Home => "home",
             Page::Music => "music",
             Page::Notifications => "notifications",
@@ -84,6 +89,7 @@ impl Page {
 
     pub fn name(self) -> &'static str {
         match self {
+            Page::Call => "Call",
             Page::Home => "Home",
             Page::Music => "Music",
             Page::Notifications => "Notifications",
@@ -100,6 +106,8 @@ impl Page {
     /// Its icon, and filled in while it is the page on show.
     pub fn icon(self, on: bool) -> &'static str {
         match (self, on) {
+            (Page::Call, false) => "phone",
+            (Page::Call, true) => "phone-fill",
             (Page::Home, false) => "home",
             (Page::Home, true) => "home-fill",
             (Page::Music, false) => "music",
@@ -158,6 +166,9 @@ impl Page {
         if pages.is_empty() {
             pages.push(Page::Home);
         }
+        if model.call.on() {
+            pages.insert(0, Page::Call);
+        }
         pages
     }
 }
@@ -184,6 +195,10 @@ pub enum Field {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Show(Page),
+    /// The call's window comes to the front.
+    OpenCall,
+    /// The microphone, muted or not.
+    Mute(bool),
     Call(Call),
     /// Move the song to where the track was pressed, the track going from the first to the second (px).
     Seek(f32, f32),

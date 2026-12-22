@@ -20,7 +20,8 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
 use crate::alerts::{self, Alert, Kind, Moving};
 use crate::apps::{self, Looks, Timing};
 use crate::bus::{Body, Call, Said};
-use crate::canvas::{Art, Canvas, RED, Rect, Target, WHITE, figures, style};
+use crate::calls::Win;
+use crate::canvas::{Art, Canvas, GREEN, ORANGE, RED, Rect, Target, WHITE, figures, style};
 use crate::clipboard::{History, Put};
 use crate::files;
 use crate::model::{Code, Model, Share, SystemEvent};
@@ -64,6 +65,15 @@ const LYRICS_WIDTH: f32 = 720.0;
 const SIGN: f32 = 18.0;
 const SIGN_GAP: f32 = 14.0;
 const UNSEEN: f32 = 6.0;
+const CALL_PILL: crate::canvas::Style = figures(12.0, 700);
+/// A privacy dot, and the room between two.
+const DOT: f32 = 7.0;
+const DOT_GAP: f32 = 4.0;
+/// The room between two signs on one side.
+const BESIDE: f32 = 6.0;
+/// The time left and a call's length beside the clock.
+const COUNT: crate::canvas::Style = figures(13.5, 700);
+const VIOLET: crate::canvas::Rgb = [0.749, 0.353, 0.949];
 const CLOCK: crate::canvas::Style = figures(16.0, 600);
 
 /// The artist of the song in the clock's place, both together no wider than this.
@@ -279,6 +289,21 @@ impl Springs {
     }
 }
 
+/// What is beside the closed island's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    Unseen,
+    Phone,
+    /// The phone and the call's length.
+    PhoneTime,
+    CallTime,
+    Muted,
+    Cover,
+    Bars,
+    Ring,
+    TimeLeft,
+}
+
 /// What the window is to do for the island.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Want {
@@ -294,6 +319,10 @@ pub enum Want {
     /// Drag this file out, from where the pointer is pressed.
     Drag(String),
     Settings,
+    /// Bring this window to the front.
+    Show(isize),
+    /// The microphone, muted or not.
+    Mute(bool),
 }
 
 pub struct Island {
@@ -581,9 +610,11 @@ impl Island {
         match said {
             // The window's own.
             Said::Settings | Said::Report(_) => {}
+            Said::Mics(mics) => self.model.call.heard(mics),
             Said::Service(there) => {
                 self.model = Model {
                     service: there,
+                    call: std::mem::take(&mut self.model.call),
                     ..Model::default()
                 };
                 if there {
@@ -899,6 +930,45 @@ impl Island {
         self.previews.get(uri).cloned().flatten()
     }
 
+    /// The other windows as they are now: a call's is among them.
+    pub fn windows(&mut self, windows: Vec<Win>, now: &Now) {
+        self.model.call.windows(windows, now.ms());
+        self.dress_call();
+    }
+
+    /// The window whose picture the Call page shows.
+    pub fn watches(&self) -> Option<isize> {
+        let sees = self.view() == View::Open && self.ui.page == Page::Call;
+        let window = self.model.call.window().filter(|_| sees)?;
+        self.settings.call_preview.then_some(window.id)
+    }
+
+    /// That window looks like this now; none: nothing can be seen of it.
+    pub fn pictured(&mut self, picture: Option<Arc<Pixmap>>) {
+        self.model.call.picture = picture;
+    }
+
+    fn dress_call(&mut self) {
+        let app = self.model.call.app_id();
+        if !app.is_empty() && !self.looks.contains_key(app) {
+            self.looks.insert(app.to_owned(), apps::looks(app));
+        }
+    }
+
+    /// A call began or ended?
+    fn follow_call(&mut self, now: &Now) {
+        match self.model.call.step(now.ms(), self.settings.call_activity) {
+            // The island opens on it from now on.
+            Some(true) => self.picked = None,
+            Some(false) if self.ui.page == Page::Call => {
+                let next = Page::shown(&self.settings, &self.model)[0];
+                self.turn(next, now);
+            }
+            _ => {}
+        }
+        self.dress_call();
+    }
+
     /// The app in front, by its windows' name.
     pub fn front(&mut self, app: Option<&str>, now: &Now) {
         let front = app.map(|id| {
@@ -1144,7 +1214,8 @@ impl Island {
         // A page asked for by name opens even without a tab.
         let page = page.unwrap_or_else(|| {
             let unseen = self.unseen().then_some(Page::Notifications);
-            [alert, picked, unseen, Some(Page::Home)]
+            let call = Some(Page::Call);
+            [alert, picked, call, unseen, Some(Page::Home)]
                 .into_iter()
                 .flatten()
                 .chain(self.model.playing.shows().then_some(Page::Music))
@@ -1343,6 +1414,9 @@ impl Island {
         match (button, self.view()) {
             (Button::Middle, _) => self.call("Media1", "PlayPause", Body::None),
             (Button::Right, View::Alert) => self.alert_over(now),
+            (Button::Right, _) if self.model.call.window().is_some() => {
+                self.act(Action::OpenCall, now);
+            }
             (Button::Right, _) => {
                 if self.model.playing.available {
                     self.call("Media1", "Raise", Body::None);
@@ -1445,6 +1519,15 @@ impl Island {
             Action::Settings => {
                 self.close(now);
                 self.wants.push(Want::Settings);
+            }
+            Action::OpenCall => {
+                let window = self.model.call.window().map(|window| window.id);
+                self.wants.extend(window.map(Want::Show));
+                self.close(now);
+            }
+            Action::Mute(on) => {
+                self.model.call.mute(on);
+                self.wants.push(Want::Mute(on));
             }
             Action::Call(call) => {
                 self.calls.push(call);
@@ -1744,6 +1827,7 @@ impl Island {
     /// Does what is due by `now`.
     pub fn tick(&mut self, now: &Now) {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now.steady);
+        self.follow_call(now);
         if due(self.opens) {
             self.open(None, false, now);
         }
@@ -1857,6 +1941,14 @@ impl Island {
             second,
             ms,
         ))));
+
+        // The call's: on the closed island, on its page, and on the others beside the date.
+        if let Some(due) = self.model.call.deadline() {
+            by(in_ms(due - now.ms()));
+        }
+        if self.model.call.on() && view != View::Alert && seen {
+            by(in_ms(1000 - self.model.call.lasts(now.ms()) % 1000 + 5));
+        }
 
         // The timer's seconds, wherever it shows.
         let page = |page: Page| view == View::Open && self.ui.page == page;
@@ -2066,7 +2158,7 @@ impl Island {
                     (PILL_LEAST, 8.0)
                 };
                 let clock = self.middle(c, now);
-                let side = self.signs(c, now);
+                let side = self.side(c, now);
                 let side = if side > 0.0 { side + SIGN_GAP } else { 0.0 };
                 (clock + 2.0 * (side + inset)).ceil().max(least)
             }
@@ -2096,7 +2188,16 @@ impl Island {
         let (day, time) = self.date_and_time(now);
         let day = c.measure(&day, style(13.0, 400)) + 8.0;
         let time = c.measure(&time, figures(13.0, 600));
-        (12.0 + tabs + name + 12.0 + day + time + GEAR + INSET).ceil()
+        let dots = self.dots().len() as f32 * (DOT + DOT_GAP);
+        let call = self.call_pill(now).map_or(0.0, |length| {
+            c.measure(&clock::steady(&length), CALL_PILL) + 36.0
+        });
+        let extra = if dots + call > 0.0 {
+            dots + call + 12.0
+        } else {
+            0.0
+        };
+        (12.0 + tabs + name + 12.0 + extra + day + time + GEAR + INSET).ceil()
     }
 
     fn date_and_time(&self, now: &Now) -> (String, String) {
@@ -2162,22 +2263,124 @@ impl Island {
             .unwrap_or_default()
     }
 
-    /// How wide the wider sign beside the clock is; the clock stays in the middle.
-    fn signs(&self, c: &mut Draw, now: &Now) -> f32 {
-        match (self.model.playing.shows(), self.timing().is_some()) {
-            // The dot for what hasn't been seen.
-            (false, false) => {
-                if self.unseen() {
-                    UNSEEN
-                } else {
-                    0.0
-                }
-            }
-            (false, true) => {
-                let left = clock::steady(&self.time_left(now));
-                c.measure(&left, figures(13.5, 700)).max(SIGN)
-            }
+    fn call_time(&self, now: &Now) -> String {
+        pages::music::time(self.model.call.lasts(now.ms()) * 1000)
+    }
+
+    /// The signs before the clock and after it: what is under way first at the left, the others at the right, or what
+    /// goes with the first.
+    fn signs(&self) -> (Option<Sign>, Vec<Sign>) {
+        let call = &self.model.call;
+        let on = [
+            (call.on(), Sign::Phone, Sign::CallTime),
+            (self.model.playing.shows(), Sign::Cover, Sign::Bars),
+            (self.timing().is_some(), Sign::Ring, Sign::TimeLeft),
+        ];
+        let mut on = on.iter().filter(|(on, ..)| *on);
+        let Some((_, first, own)) = on.next() else {
+            return (self.unseen().then_some(Sign::Unseen), Vec::new());
+        };
+        let mut right: Vec<Sign> = on.map(|(_, sign, _)| *sign).collect();
+        if call.on() && call.muted() {
+            right.insert(0, Sign::Muted);
+        }
+        if right.is_empty() || *first == Sign::Cover {
+            right.insert(0, *own);
+        }
+        let beside = *first == Sign::Phone && !right.contains(&Sign::CallTime);
+        (Some(if beside { Sign::PhoneTime } else { *first }), right)
+    }
+
+    /// What is in use: the camera, the microphone (a call says so itself), and the shelf by a phone.
+    fn dots(&self) -> Vec<crate::canvas::Rgb> {
+        let tells = self.settings.privacy_indicators;
+        [
+            (tells && self.model.system.camera_in_use, GREEN),
+            (tells && self.model.call.others(), ORANGE),
+            (self.model.share.active, VIOLET),
+        ]
+        .into_iter()
+        .filter_map(|(on, ink)| on.then_some(ink))
+        .collect()
+    }
+
+    /// The way to the call from the other pages, by its length.
+    fn call_pill(&self, now: &Now) -> Option<String> {
+        let shows = self.model.call.on() && self.ui.page != Page::Call;
+        shows.then(|| self.call_time(now))
+    }
+
+    fn sign_width(&self, c: &mut Draw, sign: Sign, now: &Now) -> f32 {
+        match sign {
+            Sign::Unseen => UNSEEN,
+            Sign::TimeLeft => c
+                .measure(&clock::steady(&self.time_left(now)), COUNT)
+                .max(SIGN),
+            Sign::CallTime => c
+                .measure(&clock::steady(&self.call_time(now)), COUNT)
+                .max(SIGN),
+            Sign::PhoneTime => SIGN + 4.0 + self.sign_width(c, Sign::CallTime, now),
             _ => SIGN,
+        }
+    }
+
+    /// How wide what is after the clock is.
+    fn after(&self, c: &mut Draw, signs: &[Sign], now: &Now) -> f32 {
+        let dots = self.dots().len() as f32;
+        let signs: f32 = (signs.iter())
+            .map(|sign| self.sign_width(c, *sign, now) + BESIDE)
+            .sum();
+        let dots = if dots > 0.0 {
+            dots * (DOT + DOT_GAP) - DOT_GAP
+        } else {
+            0.0
+        };
+        if dots > 0.0 {
+            signs + dots
+        } else {
+            (signs - BESIDE).max(0.0)
+        }
+    }
+
+    /// How wide the wider side of the clock is; the clock stays in the middle.
+    fn side(&self, c: &mut Draw, now: &Now) -> f32 {
+        let (left, right) = self.signs();
+        let left = left.map_or(0.0, |sign| self.sign_width(c, sign, now));
+        left.max(self.after(c, &right, now))
+    }
+
+    fn draw_sign(&mut self, c: &mut Draw, sign: Sign, x: f32, cy: f32, now: &Now) {
+        let middle = x + SIGN / 2.0;
+        match sign {
+            Sign::Unseen => c.dot(x + UNSEEN / 2.0, cy, UNSEEN, WHITE, 1.0),
+            Sign::Phone => c.icon("phone-fill", middle, cy, 16.0, GREEN, 1.0),
+            Sign::PhoneTime => {
+                self.draw_sign(c, Sign::Phone, x, cy, now);
+                self.draw_sign(c, Sign::CallTime, x + SIGN + 4.0, cy, now);
+            }
+            Sign::CallTime => {
+                c.text(&self.call_time(now), COUNT, x, cy, GREEN, 1.0);
+            }
+            Sign::Muted => c.icon("mic-off-symbolic", middle, cy, 15.0, RED, 1.0),
+            Sign::Cover => {
+                let art = Rect::new(x, cy - SIGN / 2.0, SIGN, SIGN);
+                with_cx(self, now, |_, cx| pages::music::cover(c, cx, art, 5.0));
+            }
+            Sign::Bars => self.bars(c, x, cy, now),
+            Sign::Ring | Sign::TimeLeft => {
+                let Some(view) = self.timing() else {
+                    return;
+                };
+                let ink = pages::timer::ink(view.phase);
+                if sign == Sign::TimeLeft {
+                    c.text(&self.time_left(now), COUNT, x, cy, ink, 1.0);
+                    return;
+                }
+                let share = pages::timer::share(view, now.ms());
+                let radius = SIGN / 2.0 - 1.5;
+                c.circle(middle, cy, radius, 2.5, ink, 0.25);
+                c.arc(middle, cy, radius, 2.5, share, ink, 1.0);
+            }
         }
     }
 
@@ -2219,41 +2422,19 @@ impl Island {
         };
         let left = WIDTH / 2.0 - wide / 2.0 - SIGN_GAP;
         let right = WIDTH / 2.0 + wide / 2.0 + SIGN_GAP;
-        let playing = self.model.playing.shows();
-        if playing {
-            let art = Rect::new(left - SIGN, cy - SIGN / 2.0, SIGN, SIGN);
-            with_cx(self, now, |_, cx| pages::music::cover(c, cx, art, 5.0));
+        let (before, after) = self.signs();
+        if let Some(sign) = before {
+            let wide = self.sign_width(c, sign, now);
+            self.draw_sign(c, sign, left - wide, cy, now);
         }
-        let Some(view) = self.timing() else {
-            if playing {
-                self.bars(c, right, cy, now);
-            } else if self.unseen() {
-                c.dot(left - UNSEEN / 2.0, cy, UNSEEN, WHITE, 1.0);
-            }
-            return;
-        };
-        let ink = pages::timer::ink(view.phase);
-        let ring = if playing { right } else { left - SIGN };
-        let share = pages::timer::share(view, now.ms());
-        c.circle(ring + SIGN / 2.0, cy, SIGN / 2.0 - 1.5, 2.5, ink, 0.25);
-        c.arc(
-            ring + SIGN / 2.0,
-            cy,
-            SIGN / 2.0 - 1.5,
-            2.5,
-            share,
-            ink,
-            1.0,
-        );
-        if !playing {
-            c.text(
-                &self.time_left(now),
-                figures(13.5, 700),
-                right,
-                cy,
-                ink,
-                1.0,
-            );
+        let mut x = right;
+        for sign in after {
+            self.draw_sign(c, sign, x, cy, now);
+            x += self.sign_width(c, sign, now) + BESIDE;
+        }
+        for ink in self.dots() {
+            c.dot(x + DOT / 2.0, cy, DOT, ink, 1.0);
+            x += DOT + DOT_GAP;
         }
     }
 
@@ -2314,7 +2495,7 @@ impl Island {
     fn draw_page(&mut self, c: &mut Draw, page: Page, area: Rect, now: &Now) {
         let service = self.model.service;
         with_cx(self, now, |_, cx| {
-            if !service && page != Page::Notifications {
+            if !service && !matches!(page, Page::Notifications | Page::Call) {
                 let area = Rect { h: PAGE, ..area };
                 return pages::empty(
                     c,
@@ -2325,6 +2506,7 @@ impl Island {
                 );
             }
             match page {
+                Page::Call => pages::call::draw(c, cx, area),
                 Page::Home => home::draw(c, cx, area),
                 Page::Music => pages::music::draw(c, cx, area),
                 Page::Timer => pages::timer::draw(c, cx, area),
@@ -2364,7 +2546,8 @@ impl Island {
                 Page::Notifications if self.ui.quiet => "bell-off-fill",
                 page => page.icon(on),
             };
-            c.icon(icon, x + 18.0, cy, 16.0, WHITE, alpha);
+            let ink = if page == Page::Call { GREEN } else { WHITE };
+            c.icon(icon, x + 18.0, cy, 16.0, ink, alpha);
             if page == Page::Notifications && self.unseen() {
                 c.dot(x + 25.0, cy - 6.0, 6.0, RED, 1.0);
             }
@@ -2383,7 +2566,21 @@ impl Island {
         let right = right - GEAR;
         let (day, time) = self.date_and_time(now);
         let wide = c.ending(&time, figures(13.0, 600), right, cy, WHITE, 1.0);
-        c.ending(&day, style(13.0, 400), right - wide - 8.0, cy, WHITE, 0.9);
+        let wide =
+            wide + 8.0 + c.ending(&day, style(13.0, 400), right - wide - 8.0, cy, WHITE, 0.9);
+        let mut right = right - wide - 12.0;
+        for ink in self.dots().into_iter().rev() {
+            c.dot(right - DOT / 2.0, cy, DOT, ink, 1.0);
+            right -= DOT + DOT_GAP;
+        }
+        if let Some(length) = self.call_pill(now) {
+            let wide = c.measure(&length, CALL_PILL) + 32.0;
+            let pill = Rect::new(right - wide - 4.0, cy - 11.0, wide, 22.0);
+            let lit = c.target(pill, Action::Show(Page::Call));
+            c.fill(pill, 11.0, GREEN, if lit { 0.32 } else { 0.2 });
+            c.icon("phone-fill", pill.x + 14.0, cy, 12.0, GREEN, 1.0);
+            c.text(&length, CALL_PILL, pill.x + 23.0, cy, GREEN, 1.0);
+        }
     }
 }
 
@@ -2713,6 +2910,72 @@ mod tests {
         island.focus(true, &at(9210));
         island.focus(false, &at(9300));
         assert_eq!(island.view(), View::Closed);
+    }
+
+    fn mics(names: &[&str], muted: bool) -> Said {
+        let recordings = (names.iter().enumerate())
+            .map(|(i, name)| crate::mics::Recording {
+                index: i as u32,
+                names: vec![(*name).to_owned()],
+                name: (*name).to_owned(),
+            })
+            .collect();
+        Said::Mics(crate::mics::Mics { recordings, muted })
+    }
+
+    #[test]
+    fn a_call_is_first_and_its_window_a_press_away() {
+        let mut island = island(Settings::default());
+        let front = |title: &str| Win {
+            id: 4,
+            app: "chromium".into(),
+            title: title.into(),
+            front: true,
+        };
+        island.windows(vec![front("Meet - kgm-mwyq-mge - Chromium")], &at(0));
+        island.hear(mics(&["Chromium"], false), &at(0));
+        assert_eq!(island.due(&at(100)), Some(at(2000).steady));
+        island.tick(&at(2000));
+        assert!(island.model.call.on());
+        assert_eq!(island.signs(), (Some(Sign::PhoneTime), vec![Sign::Cover]));
+        let ms = settle(&mut island, 75_000, "call-closed");
+        island.hear(Said::Toggle(String::new()), &at(ms));
+        assert_eq!((island.page(), island.watches()), (Page::Call, Some(4)));
+        let ms = settle(&mut island, ms, "call-frame");
+        let mut window = Pixmap::new(320, 192).unwrap();
+        window.fill(tiny_skia::Color::from_rgba8(40, 90, 160, 255));
+        island.pictured(Some(Arc::new(window)));
+        island.act(Action::Mute(true), &at(ms));
+        assert_eq!(island.wants(), [Want::Mute(true)]);
+        let ms = settle(&mut island, ms, "call-muted");
+        island.act(Action::Show(Page::Timer), &at(ms));
+        assert_eq!(island.watches(), None);
+        let ms = settle(&mut island, ms, "call-elsewhere");
+        island.press(Button::Right, &at(ms));
+        assert_eq!(island.wants(), [Want::Show(4)]);
+        assert_eq!(
+            island.signs().1,
+            [Sign::Muted, Sign::Cover],
+            "still muted once it is closed"
+        );
+        told(
+            &mut island,
+            "System1",
+            "State",
+            r#"{"battery":null,"bluetooth":[],"camera_in_use":true}"#.into(),
+            &at(ms),
+        );
+        island.hear(mics(&["Chromium", "Dictation"], true), &at(ms));
+        assert_eq!(island.dots(), [GREEN, ORANGE]);
+        let ms = settle(&mut island, ms, "call-dots");
+        // Hung up with its page open: the next page takes its place.
+        island.hear(Said::Toggle(String::new()), &at(ms));
+        assert_eq!(island.page(), Page::Timer, "as picked a moment ago");
+        island.act(Action::Show(Page::Call), &at(ms));
+        island.hear(mics(&[], true), &at(ms));
+        island.tick(&at(ms + 4000));
+        assert_eq!(island.page(), Page::Home);
+        assert!(island.dots() == [GREEN]);
     }
 
     #[test]

@@ -120,6 +120,12 @@ pub struct Settings {
     pub alert_network: bool,
     pub alert_bluetooth: bool,
     pub alert_bluetooth_battery: bool,
+    /// Finds calls by who holds the microphone.
+    pub call_activity: bool,
+    /// The call's window, live on its page.
+    pub call_preview: bool,
+    /// Dots while the camera or the microphone is in use.
+    pub privacy_indicators: bool,
     pub event_alerts: bool,
     pub event_alert_minutes: u32,
     pub devices_page: bool,
@@ -186,6 +192,9 @@ impl Default for Settings {
             alert_network: true,
             alert_bluetooth: true,
             alert_bluetooth_battery: true,
+            call_activity: true,
+            call_preview: true,
+            privacy_indicators: true,
             event_alerts: true,
             event_alert_minutes: 5,
             devices_page: false,
