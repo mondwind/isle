@@ -166,6 +166,54 @@ pub enum SystemEvent {
     Unknown,
 }
 
+/// A limit of an AI plan.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Limit {
+    pub label: String,
+    pub percent: f64,
+    /// 0 when unknown.
+    pub resets_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Plan {
+    pub id: String,
+    pub name: String,
+    pub plan: String,
+    pub windows: Vec<Limit>,
+    pub updated_ms: i64,
+    /// Why the numbers may be old.
+    pub note: String,
+    /// Why there are none.
+    pub empty: String,
+}
+
+/// `Usage1.Usage`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub providers: Vec<Plan>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AppTime {
+    pub id: String,
+    pub name: String,
+    pub ms: i64,
+}
+
+/// What `AppUsage1.GetStats` answers.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AppTimes {
+    pub today: Vec<AppTime>,
+    pub week: Vec<AppTime>,
+    pub month: Vec<AppTime>,
+}
+
 /// All of it.
 #[derive(Debug, Clone, Default)]
 pub struct Model {
@@ -179,6 +227,8 @@ pub struct Model {
     pub events: Vec<Event>,
     pub reminders: Vec<Reminder>,
     pub system: System,
+    pub usage: Usage,
+    pub apps: AppTimes,
 }
 
 impl Model {
@@ -194,6 +244,8 @@ impl Model {
             ("Calendar1", "Events") => read(json, &mut self.events),
             ("Reminders1", "Items") => read(json, &mut self.reminders),
             ("System1", "State") => read(json, &mut self.system),
+            ("Usage1", "Usage") => read(json, &mut self.usage),
+            ("AppUsage1", "GetStats") => read(json, &mut self.apps),
             _ => false,
         }
     }

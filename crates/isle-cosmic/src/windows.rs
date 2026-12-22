@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zickrian
+
+//! The other windows, as COSMIC lists them: whose is in front, and bringing an app's to the front.
+
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::reexports::client::event_created_child;
+use smithay_client_toolkit::reexports::client::globals::GlobalList;
+use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
+use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{
+    self, ExtForeignToplevelHandleV1,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::{
+    self, ExtForeignToplevelListV1,
+};
+
+use crate::protocols::toplevel_info::zcosmic_toplevel_handle_v1::{
+    self, State, ZcosmicToplevelHandleV1,
+};
+use crate::protocols::toplevel_info::zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1;
+use crate::protocols::toplevel_management::zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1;
+use crate::window::{Extra, Window};
+
+struct Other {
+    handle: ExtForeignToplevelHandleV1,
+    cosmic: Option<ZcosmicToplevelHandleV1>,
+    app: String,
+    front: bool,
+}
+
+/// Every window there is; none on a desktop that tells of none.
+#[derive(Default)]
+pub struct Windows {
+    info: Option<ZcosmicToplevelInfoV1>,
+    manager: Option<ZcosmicToplevelManagerV1>,
+    all: Vec<Other>,
+}
+
+impl Windows {
+    pub fn new(globals: &GlobalList, qh: &QueueHandle<Window>) -> Self {
+        // Before 2 it lists windows its own way.
+        let info: Option<ZcosmicToplevelInfoV1> = globals.bind(qh, 2..=3, Extra).ok();
+        if info.is_some() {
+            // Its windows come as events; nothing else is asked of it.
+            let _: Option<ExtForeignToplevelListV1> = globals.bind(qh, 1..=1, Extra).ok();
+        }
+        Self {
+            manager: globals.bind(qh, 1..=4, Extra).ok(),
+            info,
+            all: Vec::new(),
+        }
+    }
+
+    /// The app in front, by its windows' name.
+    pub fn front(&self) -> Option<&str> {
+        (self.all.iter())
+            .find(|other| other.front && !other.app.is_empty())
+            .map(|other| other.app.as_str())
+    }
+
+    /// Brings a window of the first of `apps` that has one to the front.
+    pub fn raise(&self, apps: &[String], seat: &WlSeat) {
+        let Some(manager) = &self.manager else {
+            return;
+        };
+        let window = apps
+            .iter()
+            .find_map(|app| self.all.iter().find(|other| same(&other.app, app)));
+        if let Some(handle) = window.and_then(|other| other.cosmic.as_ref()) {
+            manager.activate(handle, seat);
+        }
+    }
+
+    fn of(&mut self, handle: &ExtForeignToplevelHandleV1) -> Option<&mut Other> {
+        self.all.iter_mut().find(|other| other.handle == *handle)
+    }
+}
+
+/// Whether windows called `window` are those of the app that calls itself `app`: "org.gnome.Fractal" is "Fractal" too.
+fn same(window: &str, app: &str) -> bool {
+    let app = app.strip_suffix(".desktop").unwrap_or(app);
+    let last = window.rsplit('.').next().unwrap_or(window);
+    !app.is_empty() && (window.eq_ignore_ascii_case(app) || last.eq_ignore_ascii_case(app))
+}
+
+impl Dispatch2<ExtForeignToplevelListV1, Window> for Extra {
+    fn event(
+        &self,
+        window: &mut Window,
+        _: &ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        _: &Connection,
+        qh: &QueueHandle<Window>,
+    ) {
+        if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
+            let windows = &mut window.windows;
+            let cosmic =
+                (windows.info.as_ref()).map(|info| info.get_cosmic_toplevel(&toplevel, qh, Extra));
+            windows.all.push(Other {
+                handle: toplevel,
+                cosmic,
+                app: String::new(),
+                front: false,
+            });
+        }
+    }
+
+    event_created_child!(Window, ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, Extra)
+    ]);
+}
+
+impl Dispatch2<ExtForeignToplevelHandleV1, Window> for Extra {
+    fn event(
+        &self,
+        window: &mut Window,
+        handle: &ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
+        use ext_foreign_toplevel_handle_v1::Event;
+        let windows = &mut window.windows;
+        match event {
+            Event::AppId { app_id } => {
+                if let Some(other) = windows.of(handle) {
+                    other.app = app_id;
+                }
+            }
+            Event::Closed => {
+                if let Some(cosmic) = windows.of(handle).and_then(|other| other.cosmic.take()) {
+                    cosmic.destroy();
+                }
+                windows.all.retain(|other| other.handle != *handle);
+                handle.destroy();
+            }
+            _ => return,
+        }
+        window.fronted();
+    }
+}
+
+impl Dispatch2<ZcosmicToplevelHandleV1, Window> for Extra {
+    fn event(
+        &self,
+        window: &mut Window,
+        handle: &ZcosmicToplevelHandleV1,
+        event: zcosmic_toplevel_handle_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
+        let zcosmic_toplevel_handle_v1::Event::State { state } = event else {
+            return;
+        };
+        let front = (state.as_chunks::<4>().0.iter())
+            .any(|state| u32::from_ne_bytes(*state) == State::Activated as u32);
+        let other =
+            (window.windows.all.iter_mut()).find(|other| other.cosmic.as_ref() == Some(handle));
+        if let Some(other) = other {
+            other.front = front;
+            window.fronted();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same;
+
+    #[test]
+    fn an_app_is_known_by_either_name() {
+        assert!(same("org.gnome.Fractal", "org.gnome.Fractal"));
+        assert!(same("org.gnome.Fractal", "fractal"));
+        assert!(same("firefox", "Firefox"));
+        assert!(same("firefox", "firefox.desktop"));
+        assert!(!same("org.gnome.Fractal", "gnome"));
+        assert!(!same("", ""));
+    }
+}

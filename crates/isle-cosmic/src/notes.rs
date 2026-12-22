@@ -23,11 +23,42 @@ use crate::bus::Said;
 use crate::pictures;
 use crate::settings::Notices;
 
-const SERVICE: &str = "org.freedesktop.Notifications";
+pub const SERVICE: &str = "org.freedesktop.Notifications";
 /// Characters of a text the island may show: far more than fit, while an app may send a whole letter.
 const SHOWN_TEXT: usize = 500;
 /// Notifications whose number COSMIC has yet to give; one never answered goes with the oldest.
 const UNANSWERED: usize = 32;
+
+/// The most the island lists.
+const KEPT: usize = 200;
+
+/// How much a notification matters, the most first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Rank {
+    Critical,
+    #[default]
+    Normal,
+    /// Only for the list.
+    Low,
+}
+
+/// One in the island's list, and when it came (ms since 1970).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kept {
+    pub note: Note,
+    pub at_ms: i64,
+    pub seen: bool,
+}
+
+/// Puts `note` in the list, the newest last; it takes the place of what it replaces.
+pub fn keep(kept: &mut Vec<Kept>, note: Note, at_ms: i64, seen: bool) {
+    kept.retain(|other| other.note.id != note.id);
+    if !note.passing {
+        kept.push(Kept { note, at_ms, seen });
+    }
+    let over = kept.len().saturating_sub(KEPT);
+    kept.drain(..over);
+}
 
 /// A notification, as COSMIC's service took it.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -37,7 +68,11 @@ pub struct Note {
     pub body: String,
     /// The sender's face or the app's icon, square.
     pub picture: Option<Arc<Pixmap>>,
-    pub critical: bool,
+    pub rank: Rank,
+    /// The names its app may go by, the best first.
+    pub apps: Vec<String>,
+    /// Whether the island says it as it comes: not where COSMIC does, nor one that is only for the list.
+    pub says: bool,
     /// It isn't kept anywhere: "Screenshot taken".
     pub passing: bool,
 }
@@ -119,10 +154,8 @@ pub async fn follow(said: Sender<Said>) -> anyhow::Result<()> {
                 let Ok(id) = message.body().deserialize::<u32>() else {
                     continue;
                 };
-                if !Notices::load().isle {
-                    continue;
-                }
                 answered.note.id = id;
+                answered.note.says = answered.note.rank != Rank::Low && Notices::load().isle;
                 let said = said.clone();
                 // A large picture holds up nothing else.
                 tokio::task::spawn_blocking(move || {
@@ -155,7 +188,7 @@ type Notify<'a> = (
     i32,
 );
 
-/// `Notify`'s call; none for one that is only for the list.
+/// `Notify`'s call; none for one that says nothing.
 fn read(message: &Message) -> anyhow::Result<Option<Sent>> {
     let body = message.body();
     let (app, _, icon, title, text, _, hints, _): Notify = body.deserialize()?;
@@ -163,9 +196,6 @@ fn read(message: &Message) -> anyhow::Result<Option<Sent>> {
         Value::U8(urgency) => Some(*urgency),
         _ => None,
     });
-    if urgency == Some(0) {
-        return Ok(None);
-    }
     let flag = |name: &str| matches!(hints.get(name), Some(Value::Bool(true)));
     let word = |name: &str| match hints.get(name) {
         Some(Value::Str(word)) if !word.is_empty() => Some(word.to_string()),
@@ -194,7 +224,15 @@ fn read(message: &Message) -> anyhow::Result<Option<Sent>> {
         note: Note {
             title,
             body,
-            critical: urgency == Some(2),
+            rank: match urgency {
+                Some(0) => Rank::Low,
+                Some(2) => Rank::Critical,
+                _ => Rank::Normal,
+            },
+            apps: word("desktop-entry")
+                .into_iter()
+                .chain((!app.is_empty()).then(|| app.to_owned()))
+                .collect(),
             passing: flag("transient"),
             ..Note::default()
         },
@@ -323,12 +361,36 @@ mod tests {
             sent("Mo ", "<b>Dinner</b>\n at 8 &amp; a film?", hints).unwrap();
         assert_eq!(note.title, "Mo");
         assert_eq!(note.body, "Dinner at 8 & a film?");
-        assert!(note.critical && note.passing);
+        assert!(note.rank == Rank::Critical && note.passing);
+        assert_eq!(note.apps, ["org.gnome.Fractal", "Fractal"]);
         assert_eq!(picture.names, ["org.gnome.Fractal", "fractal"]);
-        // No title: the app's name stands in. A quiet one is only for the list.
+        // No title: the app's name stands in. A quiet one is told apart.
         let bare = sent("", "Done", HashMap::new()).unwrap().note;
-        assert_eq!((bare.title.as_str(), bare.critical), ("Fractal", false));
-        assert!(sent("Mo", "", HashMap::from([("urgency", Value::U8(0))])).is_none());
+        assert_eq!((bare.title.as_str(), bare.rank), ("Fractal", Rank::Normal));
+        let quiet = sent("Mo", "", HashMap::from([("urgency", Value::U8(0))])).unwrap();
+        assert_eq!(quiet.note.rank, Rank::Low);
+    }
+
+    #[test]
+    fn the_list_keeps_the_newest_and_nothing_twice() {
+        let note = |id| Note {
+            id,
+            ..Note::default()
+        };
+        let mut kept = Vec::new();
+        for id in 0..KEPT as u32 + 5 {
+            keep(&mut kept, note(id), i64::from(id), true);
+        }
+        assert_eq!((kept.len(), kept[0].note.id), (KEPT, 5));
+        keep(&mut kept, note(7), 999, true);
+        assert_eq!((kept.len(), kept[KEPT - 1].at_ms), (KEPT, 999));
+        // "Screenshot taken" is only said.
+        let passing = Note {
+            passing: true,
+            ..note(8)
+        };
+        keep(&mut kept, passing, 1000, true);
+        assert_eq!(kept.len(), KEPT - 1);
     }
 
     #[test]

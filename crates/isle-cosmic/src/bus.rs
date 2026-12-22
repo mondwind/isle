@@ -17,13 +17,14 @@ use zbus::{Connection, MatchRule, Message, MessageStream, interface, message};
 const DAEMON: &str = "io.github.zickrian.isle.Daemon";
 const DAEMON_PATH: &str = "/io/github/zickrian/isle/Daemon";
 /// The interfaces the island shows, before `io.github.zickrian.isle.`.
-const INTERFACES: [&str; 6] = [
+const INTERFACES: [&str; 7] = [
     "Media1",
     "Pomodoro1",
     "Todo1",
     "Calendar1",
     "Reminders1",
     "System1",
+    "Usage1",
 ];
 const PREFIX: &str = "io.github.zickrian.isle.";
 
@@ -45,9 +46,14 @@ pub enum Said {
     Note(crate::notes::Note),
     /// It was read elsewhere, or its app took it back.
     NoteGone(u32),
+    /// A limit of an AI plan is nearly used up: whose, which, its share (%) and when it resets (ms since 1970).
+    Limit(String, String, f64, i64),
     /// Open on a page ("" for the usual one), or close if it is open there.
     Toggle(String),
 }
+
+/// An app that was in front: its id, its name, since when (ms since 1970) and for how long (ms).
+pub type Stretch = (String, String, i64, i64);
 
 /// What a call carries.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,9 +65,11 @@ pub enum Body {
     Text(String),
     Texts(String, String),
     IdFlag(u64, bool),
+    Note(u32),
+    Times(Vec<Stretch>),
 }
 
-/// A call to isled.
+/// A call to isled, or to COSMIC's notification service (`notes::SERVICE`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
     pub interface: &'static str,
@@ -230,10 +238,17 @@ async fn run(
             }
             call = calls.recv() => {
                 let Some(call) = call else { return Ok(()) };
-                let bus = bus.clone();
+                // What was timed is in before anyone asks for it.
+                if call.method == "Report" {
+                    if let Err(err) = send(bus, said, &call).await {
+                        warn!("the apps' times were not taken: {err}");
+                    }
+                    continue;
+                }
+                let (bus, said) = (bus.clone(), said.clone());
                 // Each on its own: a slow player holds up nothing else.
                 tokio::spawn(async move {
-                    if let Err(err) = send(&bus, &call).await {
+                    if let Err(err) = send(&bus, &said, &call).await {
                         warn!("{}.{} failed: {err}", call.interface, call.method);
                     }
                 });
@@ -302,6 +317,10 @@ fn hear(signal: &Message, said: &Sender<Said>) -> anyhow::Result<()> {
             let (finished, next) = signal.body().deserialize()?;
             said.send(Said::PhaseFinished(finished, next)).ok();
         }
+        ("Usage1", "Alert") => {
+            let (plan, limit, percent, resets) = signal.body().deserialize()?;
+            said.send(Said::Limit(plan, limit, percent, resets)).ok();
+        }
         ("System1", "Event") => {
             said.send(Said::System(signal.body().deserialize()?)).ok();
         }
@@ -310,7 +329,17 @@ fn hear(signal: &Message, said: &Sender<Said>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn send(bus: &Connection, call: &Call) -> zbus::Result<()> {
+/// The calls whose answer the island shows.
+const ANSWERED: [&str; 1] = ["GetStats"];
+
+async fn send(bus: &Connection, said: &Sender<Said>, call: &Call) -> zbus::Result<()> {
+    if let Body::Note(id) = call.body {
+        let path = "/org/freedesktop/Notifications";
+        let service = crate::notes::SERVICE;
+        let to = Some(service);
+        bus.call_method(to, path, to, call.method, &(id,)).await?;
+        return Ok(());
+    }
     let interface = format!("{PREFIX}{}", call.interface);
     macro_rules! call {
         ($body:expr) => {
@@ -324,7 +353,7 @@ async fn send(bus: &Connection, call: &Call) -> zbus::Result<()> {
             .await
         };
     }
-    match &call.body {
+    let answer = match &call.body {
         Body::None => call!(&()),
         Body::Flag(on) => call!(&(on,)),
         Body::Number(n) => call!(&(n,)),
@@ -332,6 +361,13 @@ async fn send(bus: &Connection, call: &Call) -> zbus::Result<()> {
         Body::Text(text) => call!(&(text,)),
         Body::Texts(a, b) => call!(&(a, b)),
         Body::IdFlag(id, on) => call!(&(id, on)),
+        Body::Times(times) => call!(&(times,)),
+        Body::Note(_) => return Ok(()),
+    }?;
+    if ANSWERED.contains(&call.method) {
+        let json = answer.body().deserialize()?;
+        let (interface, method) = (call.interface.to_owned(), call.method.to_owned());
+        said.send(Said::Property(interface, method, json)).ok();
     }
-    .map(drop)
+    Ok(())
 }

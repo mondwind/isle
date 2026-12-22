@@ -16,7 +16,7 @@ use tiny_skia::Pixmap;
 use crate::bus::{Body, Call};
 use crate::canvas::{BLUE, GREEN, RED, Rect, Rgb, WHITE, figures, style};
 use crate::model::{Event, NowPlaying, Reminder, SystemEvent};
-use crate::notes::Note;
+use crate::notes::{Note, Rank};
 use crate::pages::{Action, Cx, Draw, Page, music, pill};
 use crate::settings::Settings;
 
@@ -49,6 +49,8 @@ pub enum Kind {
     Note(u32),
     /// Notifications that waited, as one.
     Notes(Vec<u32>),
+    /// An AI plan's limit: whose and which.
+    Limit(String, String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,13 +126,13 @@ impl Alert {
         !self.urgent
             && matches!(
                 self.kind,
-                Power | Network | Device(_) | Event(_) | Note(_) | Notes(_)
+                Power | Network | Device(_) | Event(_) | Note(_) | Notes(_) | Limit(..)
             )
     }
 
     /// Whether the pointer resting on it holds it to be read, instead of opening the island over it.
     pub fn holds(&self) -> bool {
-        self.button.is_some() || matches!(self.kind, Kind::Note(_) | Kind::Notes(_))
+        self.button.is_some()
     }
 }
 
@@ -150,12 +152,13 @@ pub fn of_level(reading: Reading) -> Alert {
 }
 
 pub fn of_note(note: Note, settings: &Settings) -> Alert {
+    let critical = note.rank == Rank::Critical;
     let badge = match note.picture {
         Some(picture) => Badge::Picture(picture),
-        None => Badge::Icon("bell", note.critical.then_some(RED)),
+        None => Badge::Icon("bell", critical.then_some(RED)),
     };
     let mut alert = Alert::new(Kind::Note(note.id), badge, note.title, note.body);
-    alert.length = if note.critical {
+    alert.length = if critical {
         STICKY
     } else if note.passing {
         PASSING
@@ -163,8 +166,9 @@ pub fn of_note(note: Note, settings: &Settings) -> Alert {
         Duration::from_secs(settings.notification_seconds.into())
     };
     alert.sticky = true;
-    alert.instant = note.critical;
-    alert.urgent = note.critical;
+    alert.page = Page::Notifications;
+    alert.instant = critical;
+    alert.urgent = critical;
     alert
 }
 
@@ -172,9 +176,27 @@ pub fn of_note(note: Note, settings: &Settings) -> Alert {
 pub fn of_notes(ids: Vec<u32>, settings: &Settings) -> Alert {
     let title = format!("{} new notifications", ids.len());
     let badge = Badge::Icon("bell", None);
-    let mut alert = Alert::new(Kind::Notes(ids), badge, title, "Listed in COSMIC's panel");
+    let mut alert = Alert::new(Kind::Notes(ids), badge, title, "Hover to read them");
+    alert.page = Page::Notifications;
     alert.length = Duration::from_secs(settings.notification_seconds.into());
     alert.sticky = true;
+    alert
+}
+
+/// A limit of an AI plan that is nearly used up; `when` it resets.
+pub fn of_limit(plan: String, limit: &str, percent: f64, when: &str, settings: &Settings) -> Alert {
+    let critical = percent.round() >= f64::from(settings.usage_critical);
+    let subtitle = if when.is_empty() {
+        limit.to_owned()
+    } else {
+        format!("{limit} \u{b7} resets {when}")
+    };
+    let kind = Kind::Limit(plan.clone(), limit.to_owned());
+    let badge = Badge::Icon("gauge", critical.then_some(RED));
+    let mut alert = Alert::new(kind, badge, plan, subtitle);
+    alert.value = Some(format!("{:.0}%", percent.round()));
+    alert.length = STICKY;
+    alert.page = Page::Usage;
     alert
 }
 

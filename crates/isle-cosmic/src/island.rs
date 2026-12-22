@@ -4,7 +4,7 @@
 //! The island itself: closed, saying something, or open; what it does with what isled says and what is pressed; and
 //! its picture. It knows nothing of Wayland: `window` hands it input and shows what it draws.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use isle_core::clock::{self, Moment};
@@ -17,14 +17,16 @@ use jiff::ZonedDateTime;
 use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
 
 use crate::alerts::{self, Alert, Kind, Moving};
+use crate::apps::{self, Looks, Timing};
 use crate::bus::{Body, Call, Said};
-use crate::canvas::{Art, Canvas, Rect, Target, WHITE, figures, style};
+use crate::canvas::{Art, Canvas, RED, Rect, Target, WHITE, figures, style};
 use crate::model::{Model, SystemEvent};
+use crate::notes::{self, Kept, Rank};
 use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
 use crate::settings::{CosmicClock, Notices, OpenOn, Settings, Shape};
 
 /// The window, always this large: the island grows in it, so nothing is laid out by COSMIC while it moves.
-pub const WIDTH: f32 = 800.0;
+pub const WIDTH: f32 = 920.0;
 pub const HEIGHT: f32 = 376.0;
 
 /// The closed notch, and the pill (the GNOME extension's in its top bar).
@@ -34,7 +36,11 @@ const NOTCH_LEAST: f32 = 116.0;
 const PILL_LEAST: f32 = 88.0;
 const NOTCH_ALERT: Look = Look::new(alerts::HEIGHT, 18.0, 13.0, 0.0);
 const PILL_ALERT: Look = Look::new(alerts::HEIGHT, 25.0, 0.0, 8.0);
+/// How far fingers go for the next AI plan (px).
+const SWIPE: f32 = 60.0;
 const HEADER: f32 = 36.0;
+/// A tab without its name.
+const TAB: f32 = 36.0;
 const PAGE: f32 = 150.0;
 const INSET: f32 = 20.0;
 const NOTCH_OPEN: Look = Look::new(HEADER + PAGE + INSET, 32.0, 22.0, 0.0);
@@ -45,6 +51,7 @@ const LYRICS_WIDTH: f32 = 720.0;
 /// A sign beside the clock (the cover, the bars, the timer's ring), and the room between them.
 const SIGN: f32 = 18.0;
 const SIGN_GAP: f32 = 14.0;
+const UNSEEN: f32 = 6.0;
 const CLOCK: crate::canvas::Style = figures(16.0, 600);
 
 const CLOSE_AFTER: Duration = Duration::from_millis(300);
@@ -286,7 +293,19 @@ pub struct Island {
     covered: bool,
     /// Whether Do Not Disturb is on, asked as it matters: nothing has to be told as it changes.
     quiet: fn() -> bool,
+    /// Turns it on or off.
+    disturb: fn(bool),
+    /// The notifications that came, the newest last; COSMIC's service has them too.
+    kept: Vec<Kept>,
+    timing: Timing,
+    looks: HashMap<String, Looks>,
+    /// How far fingers went towards the next AI plan.
+    swiped: f32,
+    /// What the open island's header takes (px).
+    header: f32,
     calls: Vec<Call>,
+    /// The apps, by the names one may go by, whose window is to come to the front.
+    raises: Vec<Vec<String>>,
     chime: bool,
 }
 
@@ -383,7 +402,18 @@ impl Island {
             idle: false,
             covered: false,
             quiet: || Notices::load().do_not_disturb,
+            disturb: |on| {
+                if let Err(err) = Notices::set_quiet(on) {
+                    log::warn!("Do Not Disturb could not be changed: {err:#}");
+                }
+            },
+            kept: Vec::new(),
+            timing: Timing::default(),
+            looks: HashMap::new(),
+            swiped: 0.0,
+            header: 0.0,
             calls: Vec::new(),
+            raises: Vec::new(),
             chime: false,
         }
     }
@@ -406,6 +436,20 @@ impl Island {
         let (online, netease) = (self.settings.lyrics_online, self.settings.lyrics_netease);
         self.call("Media1", "SetLyricsNetease", Body::Flag(netease));
         self.call("Media1", "SetLyrics", Body::Flag(online));
+        let set = &self.settings;
+        let plans = serde_json::json!({
+            "enabled": set.usage_enabled,
+            "claude": set.usage_claude,
+            "codex": set.usage_codex,
+            "grok": set.usage_grok,
+            "agy": set.usage_agy,
+            "opencode": set.usage_opencode,
+            "qwen": set.usage_qwen,
+            "assistant": false,
+            "warn": set.usage_warn,
+            "critical": set.usage_critical,
+        });
+        self.call("Usage1", "SetConfig", Body::Text(plans.to_string()));
         self.watch();
     }
 
@@ -439,6 +483,10 @@ impl Island {
     }
 
     /// Whether to play the chime now.
+    pub fn raises(&mut self) -> Vec<Vec<String>> {
+        std::mem::take(&mut self.raises)
+    }
+
     pub fn chimes(&mut self) -> bool {
         std::mem::take(&mut self.chime) && self.settings.chimes
     }
@@ -483,8 +531,10 @@ impl Island {
                 if let Some(before) = before {
                     self.new_song(&before, now);
                 }
-                if (interface.as_str(), name.as_str()) == ("Pomodoro1", "State") {
-                    self.phase_over(now);
+                match (interface.as_str(), name.as_str()) {
+                    ("Pomodoro1", "State") => self.phase_over(now),
+                    ("AppUsage1", "GetStats") => self.dress(),
+                    _ => {}
                 }
             }
             Said::PhaseFinished(finished, next) => {
@@ -507,11 +557,55 @@ impl Island {
                     self.say(alerts::of_level(reading), now);
                 }
             }
-            Said::Note(note) => self.say(alerts::of_note(note, &self.settings), now),
-            Said::NoteGone(id) => self.note_gone(id, now),
+            Said::Note(note) => {
+                // Read as it comes, where the list is on show; and COSMIC said what the island doesn't, but for Do Not
+                // Disturb.
+                let reads = self.view() == View::Open && self.ui.page == Page::Notifications;
+                let told = !note.says && (note.rank == Rank::Low || !(self.quiet)());
+                notes::keep(&mut self.kept, note.clone(), now.ms(), reads || told);
+                if note.says && !reads {
+                    self.say(alerts::of_note(note, &self.settings), now);
+                }
+            }
+            Said::NoteGone(id) => {
+                self.kept.retain(|kept| kept.note.id != id);
+                self.note_gone(id, now);
+            }
+            Said::Limit(plan, limit, percent, resets) => {
+                if self.settings.usage_enabled {
+                    let when = with_cx(self, now, |_, cx| pages::usage::when(cx, resets));
+                    let alert = alerts::of_limit(plan, &limit, percent, &when, &self.settings);
+                    self.say(alert, now);
+                }
+            }
             Said::Toggle(page) => self.toggle(Page::from_id(&page), now),
         }
         self.tick(now);
+    }
+
+    /// The timed apps' icons, each looked for once.
+    fn dress(&mut self) {
+        let times = &self.model.apps;
+        for app in times.today.iter().chain(&times.week).chain(&times.month) {
+            if !self.looks.contains_key(&app.id) {
+                self.looks.insert(app.id.clone(), apps::looks(&app.id));
+            }
+        }
+    }
+
+    /// The app in front, by its windows' name.
+    pub fn front(&mut self, app: Option<&str>, now: &Now) {
+        let front = app.map(|id| {
+            let name = apps::find(id).map_or_else(|| id.to_owned(), |app| app.name);
+            (id.to_owned(), name)
+        });
+        self.timing.front(front, now.steady, now.ms());
+    }
+
+    /// Nobody has touched the computer for so long that no app is in use, or someone is back. A film keeps it from being
+    /// so long.
+    pub fn away(&mut self, away: bool, now: &Now) {
+        self.timing.away(away, now.steady, now.ms());
     }
 
     /// Another song took over, not the first one heard of and not one still loading.
@@ -689,6 +783,7 @@ impl Island {
     /// The alert on show goes; the next one comes, if any.
     fn alert_over(&mut self, now: &Now) {
         if let Some(shown) = self.alert.take() {
+            self.saw(&shown.alert.kind);
             self.calls.extend(shown.alert.seen);
         }
         self.opens = None;
@@ -699,6 +794,21 @@ impl Island {
                 self.next_alert(now);
             }
         }
+    }
+
+    /// The notification an alert was of has been read.
+    fn saw(&mut self, kind: &Kind) {
+        for kept in &mut self.kept {
+            kept.seen |= match kind {
+                Kind::Note(id) => kept.note.id == *id,
+                Kind::Notes(ids) => ids.contains(&kept.note.id),
+                _ => false,
+            };
+        }
+    }
+
+    fn unseen(&self) -> bool {
+        self.kept.iter().any(|kept| !kept.seen)
     }
 
     // Opening and closing.
@@ -716,7 +826,7 @@ impl Island {
     }
 
     fn open(&mut self, page: Option<Page>, held: bool, now: &Now) {
-        let shown = Page::shown(&self.settings);
+        let shown = Page::shown(&self.settings, &self.model);
         let alert = self.alert.take().map(|shown| {
             self.calls.extend(shown.alert.seen);
             shown.alert.page
@@ -727,7 +837,8 @@ impl Island {
             .map(|(page, _)| page);
         // A page asked for by name opens even without a tab.
         let page = page.unwrap_or_else(|| {
-            [alert, picked, Some(Page::Home)]
+            let unseen = self.unseen().then_some(Page::Notifications);
+            [alert, picked, unseen, Some(Page::Home)]
                 .into_iter()
                 .flatten()
                 .chain(self.model.playing.shows().then_some(Page::Music))
@@ -744,6 +855,7 @@ impl Island {
         self.song = None;
         self.view = View::Open;
         self.watch();
+        self.arrive(now);
     }
 
     pub fn close(&mut self, now: &Now) {
@@ -780,6 +892,35 @@ impl Island {
         self.ui.page = page;
         self.ui.focus = None;
         self.watch();
+        self.arrive(now);
+    }
+
+    /// What the page on show needs fresh.
+    fn arrive(&mut self, now: &Now) {
+        self.ui.quiet = (self.quiet)();
+        match self.ui.page {
+            Page::Notifications => {
+                let unread = |alert: &Alert| matches!(alert.kind, Kind::Note(_) | Kind::Notes(_));
+                self.waiting.retain(|alert| !unread(alert));
+                self.kept.iter_mut().for_each(|kept| kept.seen = true);
+            }
+            Page::Apps | Page::Home if self.settings.app_usage => {
+                self.report(true, now);
+                self.call("AppUsage1", "GetStats", Body::None);
+            }
+            Page::Usage => self.call("Usage1", "Refresh", Body::None),
+            _ => {}
+        }
+    }
+
+    /// isled gets the apps' times: once a minute, or `all` there is now. Whether it got any.
+    fn report(&mut self, all: bool, now: &Now) -> bool {
+        let times = self.timing.report(all, now.steady, now.ms());
+        let some = !times.is_empty();
+        if some {
+            self.call("AppUsage1", "Report", Body::Times(times));
+        }
+        some
     }
 
     fn pick(&mut self, page: Page, now: &Now) {
@@ -874,15 +1015,14 @@ impl Island {
                 match (hit, view) {
                     (Some(action), _) => self.act(action, now),
                     (None, View::Open) => self.ui.focus = None,
-                    // Read: what it is about is in COSMIC's list.
-                    (None, View::Alert)
-                        if self.alert.as_ref().is_some_and(|s| {
-                            matches!(s.alert.kind, Kind::Note(_) | Kind::Notes(_))
-                        }) =>
-                    {
-                        self.alert_over(now);
-                    }
-                    (None, _) => self.open(None, false, now),
+                    (None, _) => match self.alert.as_ref().map(|shown| &shown.alert.kind) {
+                        Some(Kind::Note(id)) => {
+                            let id = *id;
+                            self.alert_over(now);
+                            self.act(Action::OpenNote(id), now);
+                        }
+                        _ => self.open(None, false, now),
+                    },
                 }
             }
         }
@@ -913,13 +1053,31 @@ impl Island {
             return;
         }
         let page = self.ui.page;
+        if page == Page::Usage {
+            self.swiped = if notch {
+                by.signum() * SWIPE
+            } else {
+                self.swiped + by
+            };
+            if self.swiped.abs() >= SWIPE {
+                let last = pages::usage::plans(&self.model.usage.providers, &self.settings).len();
+                let at = if self.swiped > 0.0 {
+                    self.ui.plan + 1
+                } else {
+                    self.ui.plan.saturating_sub(1)
+                };
+                self.ui.plan = at.min(last.saturating_sub(1));
+                self.swiped = 0.0;
+            }
+            return;
+        }
         if let Some((at, most)) = self.ui.scroll.get_mut(&page) {
             *at = (*at + by).clamp(0.0, *most);
         }
     }
 
     fn step_page(&mut self, forward: bool, round: bool, now: &Now) {
-        let shown = Page::shown(&self.settings);
+        let shown = Page::shown(&self.settings, &self.model);
         let at = shown
             .iter()
             .position(|page| *page == self.ui.page)
@@ -976,7 +1134,33 @@ impl Island {
                 self.ui.day = None;
                 self.ui.month = None;
             }
+            Action::OpenNote(id) => {
+                let kept = self.kept.iter().find(|kept| kept.note.id == id);
+                self.raises.extend(kept.map(|kept| kept.note.apps.clone()));
+                self.dismiss(id);
+                self.close(now);
+            }
+            Action::Dismiss(id) => self.dismiss(id),
+            Action::DismissAll => {
+                let ids: Vec<u32> = self.kept.iter().map(|kept| kept.note.id).collect();
+                ids.into_iter().for_each(|id| self.dismiss(id));
+            }
+            Action::Quiet(on) => {
+                (self.disturb)(on);
+                self.ui.quiet = on;
+            }
+            Action::Period(period) => {
+                self.ui.period = period;
+                self.ui.scroll.remove(&Page::Apps);
+            }
+            Action::Plan(index) => self.ui.plan = index,
         }
+    }
+
+    /// A notification goes, from COSMIC's list too.
+    fn dismiss(&mut self, id: u32) {
+        self.kept.retain(|kept| kept.note.id != id);
+        self.call(notes::SERVICE, "CloseNotification", Body::Note(id));
     }
 
     /// What was typed is kept.
@@ -1019,7 +1203,7 @@ impl Island {
         match (&key, self.ui.focus) {
             (Key::Page(forward), _) => return self.step_page(*forward, true, now),
             (Key::Tab(index), _) => {
-                if let Some(page) = Page::shown(&self.settings).get(*index) {
+                if let Some(page) = Page::shown(&self.settings, &self.model).get(*index) {
                     self.pick(*page, now);
                 }
                 return;
@@ -1128,6 +1312,16 @@ impl Island {
             .ticked
             .retain(|_, at| now.steady.saturating_duration_since(*at) < reminders::LINGER);
         self.remind(now);
+        let times = self.settings.app_usage && self.model.service;
+        self.timing.set(times, now.steady, now.ms());
+        // With the clock's tick, which comes each minute anyway.
+        if times
+            && self.report(false, now)
+            && self.view() == View::Open
+            && self.ui.page == Page::Apps
+        {
+            self.call("AppUsage1", "GetStats", Body::None);
+        }
     }
 
     fn remind(&mut self, now: &Now) {
@@ -1268,12 +1462,20 @@ impl Island {
             (View::Alert, false) => PILL_ALERT,
             (View::Open, notch) => {
                 let mut look = if notch { NOTCH_OPEN } else { PILL_OPEN };
-                if self.ui.page == Page::Home && home::rows(&Page::shown(&self.settings)).len() > 1
-                {
-                    look.height += home::SECOND;
-                }
+                look.height += self.taller(self.ui.page);
                 look
             }
+        }
+    }
+
+    /// How much taller than the others `page` is.
+    fn taller(&self, page: Page) -> f32 {
+        match page {
+            Page::Home if home::rows(&home::cards(&self.settings, &self.model)).len() > 1 => {
+                home::SECOND
+            }
+            Page::Notifications => pages::notifications::taller(&self.kept, PAGE),
+            _ => 0.0,
         }
     }
 
@@ -1369,7 +1571,10 @@ impl Island {
     /// How wide the island is to be.
     fn width(&mut self, c: &mut Draw, view: View, now: &Now) -> f32 {
         match view {
-            View::Open => self.open_width(),
+            View::Open => {
+                self.header = self.header_width(c, now);
+                self.open_width()
+            }
             View::Alert => match &mut self.alert {
                 Some(shown) => {
                     if shown.width == 0.0 {
@@ -1396,10 +1601,33 @@ impl Island {
 
     fn open_width(&self) -> f32 {
         if self.ui.page == Page::Music && self.ui.lyrics && self.model.playing.available {
-            LYRICS_WIDTH
+            LYRICS_WIDTH.max(self.header)
+        } else if self.ui.page == Page::Home {
+            let rows = home::rows(&home::cards(&self.settings, &self.model));
+            let wide = home::wide(&rows) + 2.0 * INSET;
+            OPEN_WIDTH.max(self.header).max(wide)
         } else {
-            OPEN_WIDTH
+            OPEN_WIDTH.max(self.header)
         }
+    }
+
+    /// What the tabs, the date and the time take.
+    fn header_width(&self, c: &mut Draw, now: &Now) -> f32 {
+        let tabs = Page::shown(&self.settings, &self.model).len() as f32 * (TAB + 2.0);
+        let name = c.measure(self.ui.page.name(), style(13.0, 600)) + 10.0;
+        let (day, time) = self.date_and_time(now);
+        let day = c.measure(&day, style(13.0, 400)) + 8.0;
+        let time = c.measure(&time, figures(13.0, 600));
+        (12.0 + tabs + name + 12.0 + day + time + INSET).ceil()
+    }
+
+    fn date_and_time(&self, now: &Now) -> (String, String) {
+        let at = now.moment();
+        let (mut time, half) = self.settings.hours(self.cosmic).time(at);
+        if !half.is_empty() {
+            time = format!("{time} {half}");
+        }
+        (clock::long_day(at), time)
     }
 
     fn clock(&self, now: &Now) -> String {
@@ -1434,7 +1662,14 @@ impl Island {
     /// How wide the wider sign beside the clock is; the clock stays in the middle.
     fn signs(&self, c: &mut Draw, now: &Now) -> f32 {
         match (self.model.playing.shows(), self.timing().is_some()) {
-            (false, false) => 0.0,
+            // The dot for what hasn't been seen.
+            (false, false) => {
+                if self.unseen() {
+                    UNSEEN
+                } else {
+                    0.0
+                }
+            }
             (false, true) => {
                 let left = clock::steady(&self.time_left(now));
                 c.measure(&left, figures(13.5, 700)).max(SIGN)
@@ -1481,6 +1716,8 @@ impl Island {
         let Some(view) = self.timing() else {
             if playing {
                 self.bars(c, right, cy, now);
+            } else if self.unseen() {
+                c.dot(left - UNSEEN / 2.0, cy, UNSEEN, WHITE, 1.0);
             }
             return;
         };
@@ -1540,12 +1777,8 @@ impl Island {
         self.draw_header(c, left + 12.0, left + width - INSET, now);
 
         let (shift, alpha) = (c.shift, c.alpha);
-        let body = |page: Page| {
-            let tall = if page == Page::Home {
-                PAGE + home::SECOND
-            } else {
-                PAGE
-            };
+        let body = |more: f32| {
+            let tall = PAGE + more;
             Rect::new(left + INSET, HEADER, width - 2.0 * INSET, tall)
         };
         let share = self
@@ -1557,18 +1790,20 @@ impl Island {
             // What goes can't be pressed.
             c.alpha = alpha * (1.0 - 2.0 * share).max(0.0) * 0.5;
             c.shift.0 = shift.0 + side * share;
-            self.draw_page(c, page, body(page), now);
+            let area = body(self.taller(page));
+            self.draw_page(c, page, area, now);
             c.shift.0 = shift.0 - side * (1.0 - share);
             c.alpha = alpha * share;
         }
-        self.draw_page(c, self.ui.page, body(self.ui.page), now);
+        let area = body(self.taller(self.ui.page));
+        self.draw_page(c, self.ui.page, area, now);
         (c.shift, c.alpha) = (shift, alpha);
     }
 
     fn draw_page(&mut self, c: &mut Draw, page: Page, area: Rect, now: &Now) {
         let service = self.model.service;
         with_cx(self, now, |_, cx| {
-            if !service {
+            if !service && page != Page::Notifications {
                 let area = Rect { h: PAGE, ..area };
                 return pages::empty(
                     c,
@@ -1585,6 +1820,9 @@ impl Island {
                 Page::Reminders => reminders::draw(c, cx, area),
                 Page::Calendar => calendar::draw(c, cx, area),
                 Page::Devices => pages::devices::draw(c, cx, area),
+                Page::Notifications => pages::notifications::draw(c, cx, area),
+                Page::Apps => pages::apps::draw(c, cx, area),
+                Page::Usage => pages::usage::draw(c, cx, area),
             }
         });
     }
@@ -1593,10 +1831,10 @@ impl Island {
     fn draw_header(&mut self, c: &mut Draw, left: f32, right: f32, now: &Now) {
         let cy = 18.0;
         let mut x = left;
-        for page in Page::shown(&self.settings) {
+        for page in Page::shown(&self.settings, &self.model) {
             let on = page == self.ui.page;
             let set = style(13.0, 600);
-            let mut wide = 16.0 + 20.0;
+            let mut wide = TAB;
             if on {
                 wide += 6.0 + c.measure(page.name(), set);
             }
@@ -1607,23 +1845,19 @@ impl Island {
                 c.text(page.name(), set, x + 32.0, cy, WHITE, 1.0);
             }
             let alpha = if on || lit { 1.0 } else { 0.6 };
-            c.icon(page.icon(on), x + 18.0, cy, 16.0, WHITE, alpha);
+            let icon = match page {
+                Page::Notifications if self.ui.quiet => "bell-off-fill",
+                page => page.icon(on),
+            };
+            c.icon(icon, x + 18.0, cy, 16.0, WHITE, alpha);
+            if page == Page::Notifications && self.unseen() {
+                c.dot(x + 25.0, cy - 6.0, 6.0, RED, 1.0);
+            }
             x += wide + 2.0;
         }
-        let at = now.moment();
-        let (mut time, half) = self.settings.hours(self.cosmic).time(at);
-        if !half.is_empty() {
-            time = format!("{time} {half}");
-        }
+        let (day, time) = self.date_and_time(now);
         let wide = c.ending(&time, figures(13.0, 600), right, cy, WHITE, 1.0);
-        c.ending(
-            &clock::long_day(at),
-            style(13.0, 400),
-            right - wide - 8.0,
-            cy,
-            WHITE,
-            0.9,
-        );
+        c.ending(&day, style(13.0, 400), right - wide - 8.0, cy, WHITE, 0.9);
     }
 }
 
@@ -1640,6 +1874,9 @@ fn with_cx<R>(island: &mut Island, now: &Now, f: impl FnOnce(Instant, &mut Cx) -
         now_ms: now.ms(),
         at: now.moment(),
         today: now.wall.date(),
+        tz: now.wall.time_zone(),
+        kept: &island.kept,
+        looks: &island.looks,
     };
     f(now.steady, &mut cx)
 }
@@ -1740,6 +1977,7 @@ mod tests {
         let face = Face::new(&settings, &now);
         let mut island = Island::new(settings, cosmic, &now);
         island.quiet = || false;
+        island.disturb = |_| {};
         island.hear(Said::Service(true), &now);
         let ms = now.ms();
         told(
@@ -1870,7 +2108,7 @@ mod tests {
     fn it_opens_under_the_pointer_and_closes_once_it_leaves() {
         let mut island = island(Settings::default());
         let ms = settle(&mut island, 0, "closed");
-        island.point(Some((400.0, 10.0)), &at(ms));
+        island.point(Some((WIDTH / 2.0, 10.0)), &at(ms));
         island.tick(&at(ms + 119));
         assert_eq!(island.view(), View::Closed);
         island.tick(&at(ms + 120));
@@ -1881,7 +2119,7 @@ mod tests {
         island.tick(&at(ms + 299));
         assert_eq!(island.view(), View::Open);
         // Back in time: it stays.
-        island.point(Some((400.0, 100.0)), &at(ms + 299));
+        island.point(Some((WIDTH / 2.0, 100.0)), &at(ms + 299));
         island.tick(&at(ms + 900));
         assert_eq!(island.view(), View::Open);
         island.point(None, &at(ms + 900));
@@ -1898,7 +2136,7 @@ mod tests {
         assert_eq!(island.keyboard(), Keyboard::Now);
         island.focus(true, &at(10));
         assert_eq!(island.keyboard(), Keyboard::Click);
-        island.point(Some((400.0, 10.0)), &at(10));
+        island.point(Some((WIDTH / 2.0, 10.0)), &at(10));
         island.point(None, &at(20));
         island.tick(&at(9000));
         assert_eq!(island.view(), View::Open);
@@ -1917,17 +2155,66 @@ mod tests {
     fn every_page_is_drawn_and_answers() {
         let settings = Settings {
             devices_page: true,
+            app_usage: true,
+            home_cards: Page::ALL.map(|page| page.id().to_owned()).to_vec(),
             ..Settings::default()
         };
         let mut island = island(settings);
+        let ms = at(0).ms();
+        for (id, rank, ago, title, body) in [
+            (1, Rank::Low, 200, "Screenshot saved", "In Pictures"),
+            (
+                2,
+                Rank::Normal,
+                43,
+                "Mo",
+                "Are we still on for eight? I can bring the good bread",
+            ),
+            (
+                3,
+                Rank::Critical,
+                12,
+                "Disk almost full",
+                "2 GB left on /home",
+            ),
+            (4, Rank::Normal, 2, "Build finished", ""),
+        ] {
+            let note = Note {
+                id,
+                rank,
+                title: title.into(),
+                body: body.into(),
+                ..Note::default()
+            };
+            notes::keep(&mut island.kept, note, ms - ago * 60_000, ago > 20);
+        }
+        let plans = format!(
+            r#"{{"providers":[
+            {{"id":"claude","name":"Claude","plan":"Max 5x","updated_ms":{ms},"note":"","empty":"","windows":[
+              {{"label":"5-hour limit","percent":84.2,"resets_at_ms":{}}},
+              {{"label":"Weekly limit","percent":31.0,"resets_at_ms":{}}}]}},
+            {{"id":"codex","name":"Codex","plan":"Plus","updated_ms":{ms},"note":"","empty":"","windows":[
+              {{"label":"5-hour limit","percent":12.0,"resets_at_ms":0}}]}}]}}"#,
+            ms + 5_400_000,
+            ms + 300_000_000
+        );
+        told(&mut island, "Usage1", "Usage", plans, &at(0));
+        let times = r#"{"today":[{"id":"org.mozilla.firefox","name":"Firefox","ms":7620000},
+            {"id":"com.system76.CosmicTerm","name":"COSMIC Terminal","ms":4080000},
+            {"id":"org.gnome.Fractal","name":"Fractal","ms":900000}],
+            "week":[{"id":"org.mozilla.firefox","name":"Firefox","ms":57620000}],"month":[]}"#;
+        told(&mut island, "AppUsage1", "GetStats", times.into(), &at(0));
         island.hear(Said::Toggle("home".into()), &at(0));
         let mut ms = settle(&mut island, 0, "home-devices");
         for page in [
             Page::Music,
+            Page::Notifications,
             Page::Timer,
             Page::Reminders,
             Page::Calendar,
+            Page::Apps,
             Page::Devices,
+            Page::Usage,
         ] {
             press(&mut island, |a| *a == Action::Show(page), &at(ms));
             assert_eq!(island.page(), page);
@@ -2030,7 +2317,7 @@ mod tests {
         island.hear(Said::Toggle(String::new()), &at(7000));
         assert_eq!(island.view(), View::Alert);
         // The pointer holds it, and opens the island; the alert is over then.
-        island.point(Some((400.0, 20.0)), &at(7100));
+        island.point(Some((WIDTH / 2.0, 20.0)), &at(7100));
         island.tick(&at(7220));
         assert_eq!(island.view(), View::Open);
         island.point(None, &at(7300));
@@ -2046,6 +2333,7 @@ mod tests {
             title: title.into(),
             body: "Dinner at 8, and then the film?".into(),
             picture: Some(std::sync::Arc::new(face)),
+            says: true,
             ..Note::default()
         })
     }
@@ -2127,14 +2415,18 @@ mod tests {
     }
 
     #[test]
-    fn a_notification_is_held_and_put_away_by_the_pointer() {
+    fn the_pointer_on_a_notification_opens_the_list() {
         let mut island = island(Settings::default());
         island.hear(note(1, "Mo"), &at(0));
-        island.point(Some((400.0, 20.0)), &at(1000));
-        island.tick(&at(30_000));
+        island.point(Some((WIDTH / 2.0, 20.0)), &at(1000));
+        island.tick(&at(1099));
         assert_eq!(island.view(), View::Alert);
-        island.press(Button::Left, &at(30_000));
-        assert_eq!(island.view(), View::Closed);
+        island.tick(&at(30_000));
+        assert_eq!(
+            (island.view(), island.page()),
+            (View::Open, Page::Notifications)
+        );
+        island.close(&at(30_000));
         // Taken back by its app while it shows; and nobody there to see one.
         island.point(None, &at(30_100));
         island.hear(note(2, "Mo"), &at(31_000));
@@ -2150,6 +2442,85 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_opens_its_app_and_goes_from_cosmic_s_list() {
+        let mut island = island(Settings::default());
+        let ids = |island: &mut Island| -> Vec<u32> {
+            let calls = island.calls().into_iter();
+            calls
+                .filter_map(|call| match call.body {
+                    Body::Note(id) if call.method == "CloseNotification" => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        for id in 1..=4 {
+            let Said::Note(mut note) = note(id, "Mo") else {
+                unreachable!()
+            };
+            note.apps = vec!["org.gnome.Fractal".into()];
+            // Said by COSMIC: only listed here.
+            note.says = id == 1;
+            island.hear(Said::Note(note), &at(0));
+        }
+        // Pressed as it shows.
+        island.point(Some((WIDTH / 2.0, 20.0)), &at(1000));
+        island.press(Button::Left, &at(1000));
+        assert_eq!(island.raises(), [["org.gnome.Fractal"]]);
+        assert_eq!(ids(&mut island), [1]);
+        assert_eq!((island.view(), island.kept.len()), (View::Closed, 3));
+        // And in the list.
+        island.point(None, &at(1100));
+        island.hear(Said::Toggle("notifications".into()), &at(2000));
+        let ms = settle(&mut island, 2000, "notifications-same");
+        press(&mut island, |a| *a == Action::OpenNote(2), &at(ms));
+        assert_eq!(island.raises().len(), 1);
+        assert_eq!(ids(&mut island), [2]);
+        island.hear(Said::NoteGone(3), &at(ms));
+        assert_eq!(island.kept.len(), 1);
+        island.hear(Said::Toggle("notifications".into()), &at(ms + 2000));
+        let ms = settle(&mut island, ms + 2000, "notifications-one");
+        press(&mut island, |a| *a == Action::Quiet(true), &at(ms));
+        let ms = settle(&mut island, ms, "notifications-quiet");
+        press(&mut island, |a| *a == Action::DismissAll, &at(ms));
+        assert_eq!(ids(&mut island), [4]);
+        assert!(island.ui.quiet && island.kept.is_empty());
+    }
+
+    #[test]
+    fn the_app_in_front_is_timed_only_where_asked() {
+        let timed = |app_usage: bool| {
+            let mut island = island(Settings {
+                app_usage,
+                ..Settings::default()
+            });
+            island.tick(&at(0));
+            island.front(Some("org.gnome.Fractal"), &at(0));
+            island.calls();
+            for minute in 1..=3 {
+                island.tick(&at(minute * 60_000));
+            }
+            let calls = island.calls().into_iter();
+            let times = calls.filter_map(|call| match call.body {
+                Body::Times(times) => Some(times),
+                _ => None,
+            });
+            times.flatten().map(|(_, _, _, ms)| ms).sum::<i64>()
+        };
+        assert_eq!(timed(true), 180_000);
+        assert_eq!(timed(false), 0);
+    }
+
+    #[test]
+    fn a_plan_nearly_used_up_is_said() {
+        let mut island = island(Settings::default());
+        let resets = at(0).ms() + 5_400_000;
+        let limit = Said::Limit("Claude".into(), "5-hour limit".into(), 80.4, resets);
+        island.hear(limit, &at(0));
+        assert_eq!(title(&island), Some("Claude"));
+        settle(&mut island, 0, "alert-usage");
+    }
+
+    #[test]
     fn do_not_disturb_lets_through_only_what_matters() {
         let mut island = island(Settings::default());
         island.quiet = || true;
@@ -2162,7 +2533,7 @@ mod tests {
         let Said::Note(mut alarm) = note(2, "Gas alarm") else {
             unreachable!()
         };
-        alarm.critical = true;
+        alarm.rank = Rank::Critical;
         island.hear(Said::Note(alarm), &at(100));
         assert_eq!(title(&island), Some("Gas alarm"));
         let low = r#"{"kind":"battery_low","percent":5}"#;

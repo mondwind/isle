@@ -104,7 +104,22 @@ pub struct Settings {
     pub event_alerts: bool,
     pub event_alert_minutes: u32,
     pub devices_page: bool,
+    /// Times the app in front, for the Apps page.
+    pub app_usage: bool,
+    /// How much of the user's AI plans is used, asked of each AI's own service with the sign-in it has here.
+    pub usage_enabled: bool,
+    pub usage_claude: bool,
+    pub usage_codex: bool,
+    pub usage_grok: bool,
+    pub usage_agy: bool,
+    pub usage_opencode: bool,
+    pub usage_qwen: bool,
+    /// From these shares (%) a limit warns, and is nearly used up.
+    pub usage_warn: u32,
+    pub usage_critical: u32,
     pub hidden_pages: Vec<String>,
+    /// The pages with a card on Home.
+    pub home_cards: Vec<String>,
 }
 
 impl Default for Settings {
@@ -133,7 +148,20 @@ impl Default for Settings {
             event_alerts: true,
             event_alert_minutes: 5,
             devices_page: false,
+            app_usage: false,
+            usage_enabled: true,
+            usage_claude: true,
+            usage_codex: true,
+            usage_grok: true,
+            usage_agy: false,
+            usage_opencode: true,
+            usage_qwen: true,
+            usage_warn: 80,
+            usage_critical: 95,
             hidden_pages: Vec::new(),
+            home_cards: ["notifications", "timer", "reminders", "calendar"]
+                .map(String::from)
+                .to_vec(),
         }
     }
 }
@@ -174,6 +202,8 @@ impl Settings {
         self.hover_delay = self.hover_delay.clamp(60, 1000);
         self.island_motion_ms = self.island_motion_ms.clamp(MOTION_LEAST_MS, MOTION_MOST_MS);
         self.event_alert_minutes = self.event_alert_minutes.min(60);
+        self.usage_warn = self.usage_warn.clamp(50, 99);
+        self.usage_critical = self.usage_critical.clamp(50, 100);
         self.notification_seconds = self.notification_seconds.clamp(4, 8);
         self
     }
@@ -244,13 +274,22 @@ impl Notices {
     /// Has the island show them, or COSMIC again, as many at once as it comes with. COSMIC follows the file, and keeps
     /// its list of them either way.
     pub fn choose(isle: bool) -> anyhow::Result<()> {
+        Self::write("max_notifications", if isle { "0" } else { "3" })
+    }
+
+    /// COSMIC's Do Not Disturb, on or off.
+    pub fn set_quiet(on: bool) -> anyhow::Result<()> {
+        Self::write("do_not_disturb", if on { "true" } else { "false" })
+    }
+
+    fn write(name: &str, value: &str) -> anyhow::Result<()> {
         let cosmic = dirs::config_dir().context("no home folder")?.join("cosmic");
         let folder = cosmic.join(NOTIFICATIONS).join("v1");
         std::fs::create_dir_all(&folder)?;
         // Whole or not at all: COSMIC reads it as it changes. Beside the settings, not among them.
         let new = cosmic.join(format!(".isle-{}", std::process::id()));
-        std::fs::write(&new, if isle { "0" } else { "3" })?;
-        std::fs::rename(&new, folder.join("max_notifications"))?;
+        std::fs::write(&new, value)?;
+        std::fs::rename(&new, folder.join(name))?;
         Ok(())
     }
 }

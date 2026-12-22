@@ -6,9 +6,11 @@ use zbus::names::BusName;
 use zbus::proxy::CacheProperties;
 use zbus::{Connection, fdo};
 
-const SHELL: &str = "org.gnome.Shell";
+/// Who has the island: GNOME Shell, or `isle-cosmic` where no GNOME Shell runs. Beside GNOME Shell the second name is
+/// anyone's to take, so it opens nothing there.
+const SHELLS: [&str; 2] = ["org.gnome.Shell", "io.github.zickrian.isle.Cosmic"];
 
-/// Refuses the call unless it comes from GNOME Shell.
+/// Refuses the call unless it comes from GNOME Shell, or from the island on COSMIC.
 pub async fn shell_only(connection: &Connection, header: &Header<'_>) -> fdo::Result<()> {
     let sender = header.sender().map(|s| s.as_str().to_owned());
     let shell = shell_owner(connection).await;
@@ -16,26 +18,27 @@ pub async fn shell_only(connection: &Connection, header: &Header<'_>) -> fdo::Re
         Ok(())
     } else {
         Err(fdo::Error::AccessDenied(
-            "only GNOME Shell may call this".into(),
+            "only GNOME Shell or Isle's island on COSMIC may call this".into(),
         ))
     }
 }
 
-/// The unique name GNOME Shell has on the bus, if it runs.
+/// The unique name on the bus of the shell with the island, if one runs.
 async fn shell_owner(connection: &Connection) -> Option<String> {
     let dbus = fdo::DBusProxy::builder(connection)
         .cache_properties(CacheProperties::No)
         .build()
         .await
         .ok()?;
-    let owner = dbus
-        .get_name_owner(BusName::try_from(SHELL).ok()?)
-        .await
-        .ok()?;
-    Some(owner.as_str().to_owned())
+    for name in SHELLS {
+        if let Ok(owner) = dbus.get_name_owner(BusName::try_from(name).ok()?).await {
+            return Some(owner.as_str().to_owned());
+        }
+    }
+    None
 }
 
-/// True when the sender is GNOME Shell's own bus name; no shell or no sender never passes.
+/// True when the sender is the shell's own bus name; no shell or no sender never passes.
 fn allowed(sender: Option<&str>, shell: Option<&str>) -> bool {
     matches!((sender, shell), (Some(sender), Some(shell)) if sender == shell)
 }

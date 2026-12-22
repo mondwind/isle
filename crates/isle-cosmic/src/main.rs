@@ -5,6 +5,7 @@
 //! with the other front ends are in `isle-core`.
 
 mod alerts;
+mod apps;
 mod bus;
 mod canvas;
 mod icons;
@@ -15,9 +16,11 @@ mod notes;
 mod overlap;
 mod pages;
 mod pictures;
+mod protocols;
 mod settings;
 mod setup;
 mod window;
+mod windows;
 
 const HELP: &str = "\
 Isle's island on the COSMIC desktop.
@@ -27,8 +30,8 @@ Usage: isle-cosmic [--open [PAGE] | --setup | --undo | --notifications isle|cosm
 Without an option it shows the island, until the session ends.
 
   --open [PAGE]  opens the island that runs, with the keyboard in it, or closes
-                 it when it is open there: home, music, timer, reminders,
-                 calendar or devices. For a shortcut in COSMIC Settings.
+                 it when it is open there: home, music, notifications, timer,
+                 reminders, calendar, apps, devices or usage. For a shortcut in COSMIC Settings.
   --setup        sets it up for you: makes room for it in COSMIC's panel, shows
                  notifications in it, opens it with Super+N, and starts it with
                  your session

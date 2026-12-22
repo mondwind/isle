@@ -41,6 +41,15 @@ const DAYS: [&str; 7] = [
     "Saturday",
 ];
 
+pub fn month_name(date: Date) -> &'static str {
+    MONTHS[date.month() as usize - 1]
+}
+
+/// A weekday's first letter; 0 for Sunday.
+pub fn initial(weekday: u32) -> &'static str {
+    &DAYS[weekday as usize][..1]
+}
+
 /// How many days of the month before come first, and how many weeks the month takes.
 pub fn weeks(first: Date, first_weekday: u32) -> (u32, u32) {
     let lead = (first.weekday().to_sunday_zero_offset() as u32 + 7 - first_weekday % 7) % 7;
@@ -192,7 +201,7 @@ fn event_row(c: &mut Draw, cx: &Cx, event: &Event, row: Rect) {
 
 fn month(c: &mut Draw, cx: &mut Cx, area: Rect, selected: Date) {
     let first = cx.ui.month.unwrap_or(selected).first_of_month();
-    let name = MONTHS[first.month() as usize - 1];
+    let name = month_name(first);
     let title = if first.year() == cx.today.year() {
         name.to_owned()
     } else {
@@ -226,7 +235,7 @@ fn month(c: &mut Draw, cx: &mut Cx, area: Rect, selected: Date) {
     for i in 0..7 {
         let day = (i + cx.first_weekday) % 7;
         let alpha = if day == 0 || day == 6 { 0.4 } else { 0.7 };
-        let letter = &DAYS[day as usize][..1];
+        let letter = initial(day);
         c.centred(
             letter,
             style(10.0, 600),

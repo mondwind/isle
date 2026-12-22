@@ -460,6 +460,14 @@ impl<A> Canvas<'_, A> {
         });
     }
 
+    /// Isle's icon `name`, `size` px, in its own colours.
+    pub fn drawing(&mut self, name: &'static str, cx: f32, cy: f32, size: f32) {
+        let side = (size * self.scale).round().max(1.0) as u32;
+        if let Some(icon) = self.art.icon(name, side) {
+            self.picture(&icon, Rect::round(cx, cy, size, size), 0.0);
+        }
+    }
+
     /// The picture at `path` in `rect` (a square), its corners `radius` round; whether there was one.
     pub fn cover(&mut self, path: &Path, rect: Rect, radius: f32) -> bool {
         let side = (rect.w * self.scale).round().max(1.0) as u32;

@@ -57,10 +57,15 @@ use crate::canvas::Rect;
 use crate::island::{Button, Face, HEIGHT, Island, Key, Keyboard, Now, Over, View, WIDTH};
 use crate::overlap::zcosmic_overlap_notification_v1::{self, ZcosmicOverlapNotificationV1};
 use crate::overlap::zcosmic_overlap_notify_v1::ZcosmicOverlapNotifyV1;
+use crate::protocols::toplevel_info::zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1;
+use crate::protocols::toplevel_management::zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1;
 use crate::settings::{CosmicClock, Places, Settings};
+use crate::windows::Windows;
 
 /// Without a key or the pointer for this long, nobody is there: the bars rest and reminders wait.
 const IDLE_MS: u32 = 60_000;
+/// And this long, no app is in use any more.
+const AWAY_MS: u32 = 300_000;
 /// A click of the wheel scrolls a list this far (px).
 const WHEEL: f32 = 40.0;
 /// The mouse's buttons (linux/input-event-codes.h).
@@ -87,6 +92,7 @@ pub fn run() -> anyhow::Result<()> {
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, Extra).ok();
     let idle = globals.bind(&qh, 1..=1, Extra).ok();
     let overlaps = globals.bind(&qh, 1..=1, Extra).ok();
+    let windows = Windows::new(&globals, &qh);
     let cursors = CursorShapeManager::bind(&globals, &qh).ok();
 
     let (said, heard) = channel();
@@ -122,6 +128,8 @@ pub fn run() -> anyhow::Result<()> {
         viewporter,
         idle_notifier: idle,
         idle: None,
+        away: None,
+        windows,
         overlaps,
         cursors,
         qh,
@@ -210,7 +218,7 @@ struct Drawn {
     size: (i32, i32),
 }
 
-struct Window {
+pub struct Window {
     registry: RegistryState,
     seats: SeatState,
     outputs: OutputState,
@@ -223,6 +231,9 @@ struct Window {
     viewporter: Option<WpViewporter>,
     idle_notifier: Option<ExtIdleNotifierV1>,
     idle: Option<ExtIdleNotificationV1>,
+    /// Tells once nobody has been there for minutes.
+    away: Option<ExtIdleNotificationV1>,
+    pub windows: Windows,
     overlaps: Option<ZcosmicOverlapNotifyV1>,
     cursors: Option<CursorShapeManager>,
     qh: QueueHandle<Window>,
@@ -509,6 +520,11 @@ impl Window {
         for call in self.island.calls() {
             self.bus.call(call.interface, call.method, call.body);
         }
+        for apps in self.island.raises() {
+            if let Some(seat) = self.seats.seats().next() {
+                self.windows.raise(&apps, &seat);
+            }
+        }
         if self.island.chimes() {
             chime();
         }
@@ -620,6 +636,11 @@ impl Window {
             });
             surface.layer.commit();
         }
+    }
+
+    /// Another window may be in front now.
+    pub fn fronted(&mut self) {
+        self.island.front(self.windows.front(), &Now::read());
     }
 
     /// The pointer's shape, as what is under it asks.
@@ -919,6 +940,10 @@ impl SeatHandler for Window {
                 .idle_notifier
                 .as_ref()
                 .map(|notifier| notifier.get_idle_notification(IDLE_MS, &seat, qh, Extra));
+            self.away = self
+                .idle_notifier
+                .as_ref()
+                .map(|notifier| notifier.get_idle_notification(AWAY_MS, &seat, qh, Extra));
         }
     }
 
@@ -1104,7 +1129,7 @@ impl ShmHandler for Window {
 }
 
 /// The objects smithay-client-toolkit has no handler for.
-struct Extra;
+pub struct Extra;
 
 /// Those that say nothing.
 macro_rules! silent {
@@ -1128,6 +1153,8 @@ silent!(
     WpViewporter,
     WpViewport,
     ExtIdleNotifierV1,
+    ZcosmicToplevelInfoV1,
+    ZcosmicToplevelManagerV1,
     ZcosmicOverlapNotifyV1,
 );
 
@@ -1154,12 +1181,15 @@ impl Dispatch2<ExtIdleNotificationV1, Window> for Extra {
     fn event(
         &self,
         window: &mut Window,
-        _: &ExtIdleNotificationV1,
+        object: &ExtIdleNotificationV1,
         event: ext_idle_notification_v1::Event,
         _: &Connection,
         _: &QueueHandle<Window>,
     ) {
         let idle = matches!(event, ext_idle_notification_v1::Event::Idled);
+        if window.away.as_ref() == Some(object) {
+            return window.island.away(idle, &Now::read());
+        }
         window.island.rest(idle, &Now::read());
         window.changed();
     }

@@ -3,12 +3,15 @@
 
 //! The open island's pages: what each shows, and what a press on it asks for. They only draw; `island` answers.
 
+pub mod apps;
 pub mod calendar;
 pub mod devices;
 pub mod home;
 pub mod music;
+pub mod notifications;
 pub mod reminders;
 pub mod timer;
+pub mod usage;
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -16,10 +19,13 @@ use std::time::Instant;
 use isle_core::clock::{self, Hours, Moment};
 use isle_core::edit::Edit;
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 
+use crate::apps::Looks;
 use crate::bus::{Body, Call};
 use crate::canvas::{BLUE, CARD, Canvas, GREY, GREY_LIT, Rect, Rgb, WHITE, style};
 use crate::model::Model;
+use crate::notes::Kept;
 use crate::settings::Settings;
 
 /// In the order of their tabs.
@@ -27,20 +33,26 @@ use crate::settings::Settings;
 pub enum Page {
     Home,
     Music,
+    Notifications,
     Timer,
     Reminders,
     Calendar,
+    Apps,
     Devices,
+    Usage,
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 9] = [
         Page::Home,
         Page::Music,
+        Page::Notifications,
         Page::Timer,
         Page::Reminders,
         Page::Calendar,
+        Page::Apps,
         Page::Devices,
+        Page::Usage,
     ];
 
     /// The GNOME extension's name for it, in settings and in `--open`.
@@ -48,10 +60,13 @@ impl Page {
         match self {
             Page::Home => "home",
             Page::Music => "music",
+            Page::Notifications => "notifications",
             Page::Timer => "timer",
             Page::Reminders => "todo",
             Page::Calendar => "calendar",
+            Page::Apps => "apps",
             Page::Devices => "devices",
+            Page::Usage => "usage",
         }
     }
 
@@ -65,10 +80,13 @@ impl Page {
         match self {
             Page::Home => "Home",
             Page::Music => "Music",
+            Page::Notifications => "Notifications",
             Page::Timer => "Timer",
             Page::Reminders => "Reminders",
             Page::Calendar => "Calendar",
+            Page::Apps => "Apps",
             Page::Devices => "Devices",
+            Page::Usage => "Usage",
         }
     }
 
@@ -79,22 +97,33 @@ impl Page {
             (Page::Home, true) => "home-fill",
             (Page::Music, false) => "music",
             (Page::Music, true) => "music-fill",
+            (Page::Notifications, false) => "bell",
+            (Page::Notifications, true) => "bell-fill",
             (Page::Timer, false) => "timer",
             (Page::Timer, true) => "timer-fill",
             (Page::Reminders, false) => "tasks",
             (Page::Reminders, true) => "tasks-fill",
             (Page::Calendar, false) => "calendar",
             (Page::Calendar, true) => "calendar-fill",
+            (Page::Apps, false) => "apps",
+            (Page::Apps, true) => "apps-fill",
+            (Page::Usage, false) => "gauge",
+            (Page::Usage, true) => "gauge-fill",
             (Page::Devices, false) => "headphones",
             (Page::Devices, true) => "headphones-fill",
         }
     }
 
-    /// The pages with a tab.
-    pub fn shown(settings: &Settings) -> Vec<Page> {
+    /// The pages with a tab; the AI plans' once there is one.
+    pub fn shown(settings: &Settings, model: &Model) -> Vec<Page> {
         let mut pages: Vec<Page> = Self::ALL
             .into_iter()
-            .filter(|page| *page != Page::Devices || settings.devices_page)
+            .filter(|page| match page {
+                Page::Devices => settings.devices_page,
+                Page::Apps => settings.app_usage,
+                Page::Usage => !usage::plans(&model.usage.providers, settings).is_empty(),
+                _ => true,
+            })
             .filter(|page| !settings.hidden_pages.iter().any(|id| id == page.id()))
             .collect();
         if pages.is_empty() {
@@ -126,6 +155,14 @@ pub enum Action {
     Day(Date),
     Month(i32),
     Today,
+    /// The app a notification is from comes to the front.
+    OpenNote(u32),
+    Dismiss(u32),
+    DismissAll,
+    /// Do Not Disturb, on or off.
+    Quiet(bool),
+    Period(apps::Period),
+    Plan(usize),
 }
 
 pub fn call(interface: &'static str, method: &'static str, body: Body) -> Action {
@@ -152,6 +189,11 @@ pub struct Ui {
     pub scroll: HashMap<Page, (f32, f32)>,
     /// Reminders ticked a moment ago: they linger, struck through, before they go.
     pub ticked: HashMap<u64, Instant>,
+    /// Whether Do Not Disturb was on as the island last looked.
+    pub quiet: bool,
+    pub period: apps::Period,
+    /// Which AI plan is on show.
+    pub plan: usize,
 }
 
 impl Default for Ui {
@@ -166,6 +208,9 @@ impl Default for Ui {
             month: None,
             scroll: HashMap::new(),
             ticked: HashMap::new(),
+            quiet: false,
+            period: apps::Period::Today,
+            plan: 0,
         }
     }
 }
@@ -207,6 +252,18 @@ pub struct Cx<'a> {
     pub now_ms: i64,
     pub at: Moment,
     pub today: Date,
+    pub tz: &'a TimeZone,
+    /// The notifications, the newest last.
+    pub kept: &'a [Kept],
+    /// The timed apps' icons and colours.
+    pub looks: &'a HashMap<String, Looks>,
+}
+
+/// The time of day at `ms` since 1970, as the user's clock has it.
+pub fn clock_of(cx: &Cx, ms: i64) -> String {
+    let at = jiff::Timestamp::from_millisecond(ms).unwrap_or_default();
+    let at = at.to_zoned_datetime(cx.tz.clone());
+    cx.hhmm(&at.strftime("%H:%M").to_string())
 }
 
 impl Cx<'_> {
@@ -374,8 +431,11 @@ mod tests {
     #[test]
     fn one_page_is_always_left() {
         let mut settings = Settings::default();
-        assert!(!Page::shown(&settings).contains(&Page::Devices));
+        let model = Model::default();
+        for page in [Page::Devices, Page::Apps, Page::Usage] {
+            assert!(!Page::shown(&settings, &model).contains(&page));
+        }
         settings.hidden_pages = Page::ALL.iter().map(|page| page.id().to_owned()).collect();
-        assert_eq!(Page::shown(&settings), [Page::Home]);
+        assert_eq!(Page::shown(&settings, &model), [Page::Home]);
     }
 }
