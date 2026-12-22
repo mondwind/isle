@@ -54,10 +54,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer a
 
 use crate::bus::{self, Bus, Said};
 use crate::canvas::Rect;
-use crate::island::{Button, HEIGHT, Island, Key, Keyboard, Now, Over, View, WIDTH};
+use crate::island::{Button, Face, HEIGHT, Island, Key, Keyboard, Now, Over, View, WIDTH};
 use crate::overlap::zcosmic_overlap_notification_v1::{self, ZcosmicOverlapNotificationV1};
 use crate::overlap::zcosmic_overlap_notify_v1::ZcosmicOverlapNotifyV1;
-use crate::settings::{CosmicClock, Settings};
+use crate::settings::{CosmicClock, Places, Settings};
 
 /// Without a key or the pointer for this long, nobody is there: the bars rest and reminders wait.
 const IDLE_MS: u32 = 60_000;
@@ -95,15 +95,20 @@ pub fn run() -> anyhow::Result<()> {
         .handle()
         .insert_source(heard, |event, (), window: &mut Window| {
             if let Event::Msg(said) = event {
-                if matches!(said, Said::Toggle(_)) {
+                if let Said::Toggle(page) = said {
                     window.reread();
+                    window.toggle(page);
+                } else {
+                    window.island.hear(said, &Now::read());
                 }
-                window.island.hear(said, &Now::read());
                 window.changed();
             }
         })
         .map_err(|err| anyhow::anyhow!("{err}"))?;
 
+    let settings = Settings::path()
+        .map(|path| Settings::load(&path))
+        .unwrap_or_default();
     let mut window = Window {
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &qh),
@@ -118,27 +123,23 @@ pub fn run() -> anyhow::Result<()> {
         idle_notifier: idle,
         idle: None,
         overlaps,
-        panels: HashSet::new(),
-        raise: false,
         cursors,
         qh,
         bus,
-        island: Island::new(
-            Settings::path()
-                .map(|path| Settings::load(&path))
-                .unwrap_or_default(),
-            CosmicClock::load(),
-            &Now::read(),
-        ),
-        surface: None,
+        places: settings.places(),
+        unsettled: false,
+        island: Island::new(settings.clone(), CosmicClock::load(), &Now::read()),
+        settings,
+        surfaces: Vec::new(),
+        home: 0,
+        probe: None,
         keyboard: None,
         pointer: None,
         pointer_seat: None,
         modifiers: Modifiers::default(),
-        stale: true,
         next: None,
     };
-    window.open_surface();
+    window.settle();
     loop {
         let wait = window
             .next
@@ -151,8 +152,22 @@ pub fn run() -> anyhow::Result<()> {
 /// A frame the display hasn't taken after this long is one it won't: the island is out of sight.
 const UNSEEN_AFTER: Duration = Duration::from_millis(400);
 
-/// The island's surface and what goes with it.
+/// COSMIC tells which display is in use within this long, or the island opens where it is.
+const PROBE_FOR: Duration = Duration::from_millis(250);
+
+/// The island on one display: its surface and what goes with it.
 struct Surface {
+    /// None: COSMIC chose the display.
+    output: Option<wl_output::WlOutput>,
+    face: Face,
+    /// The panels seen where the island is, by COSMIC's names for them.
+    panels: HashSet<String>,
+    /// A panel came after the island, so over it: the island is to be put back on top.
+    raise: bool,
+    /// Something changed since it was last drawn.
+    stale: bool,
+    /// When it next changes by itself.
+    next: Option<Instant>,
     layer: LayerSurface,
     viewport: Option<WpViewport>,
     fraction: Option<WpFractionalScaleV1>,
@@ -169,6 +184,21 @@ struct Surface {
     waits: bool,
     /// Since when it waits.
     since: Instant,
+}
+
+impl Surface {
+    /// When it is given up as out of sight, if it waits.
+    fn unseen(&self) -> Option<Instant> {
+        self.waits.then(|| self.since + UNSEEN_AFTER)
+    }
+}
+
+/// A dot nobody sees, put where COSMIC puts what names no display: on the one in use. The island opens there.
+struct Probe {
+    layer: LayerSurface,
+    buffer: Option<Buffer>,
+    page: String,
+    until: Instant,
 }
 
 /// A buffer, and what of it isn't see-through.
@@ -192,21 +222,23 @@ struct Window {
     idle_notifier: Option<ExtIdleNotifierV1>,
     idle: Option<ExtIdleNotificationV1>,
     overlaps: Option<ZcosmicOverlapNotifyV1>,
-    /// The panels seen where the island is, by COSMIC's names for them.
-    panels: HashSet<String>,
-    /// A panel came after the island, so over it: the island is to be put back on top.
-    raise: bool,
     cursors: Option<CursorShapeManager>,
     qh: QueueHandle<Window>,
     bus: Bus,
+    settings: Settings,
     island: Island,
-    surface: Option<Surface>,
+    places: Places,
+    /// A display went: whether the island is still where it is to be is looked at next.
+    unsettled: bool,
+    /// One on each display the island is on.
+    surfaces: Vec<Surface>,
+    /// Which of them is the island itself: the one that opens. The others are its copies.
+    home: usize,
+    probe: Option<Probe>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<Pointer>,
     pointer_seat: Option<wl_seat::WlSeat>,
     modifiers: Modifiers,
-    /// Something changed since the island was last drawn.
-    stale: bool,
     /// When something is due, or the island next changes by itself.
     next: Option<Instant>,
 }
@@ -219,8 +251,8 @@ struct Pointer {
 }
 
 impl Window {
-    /// COSMIC puts it on the display in use.
-    fn open_surface(&mut self) {
+    /// The island on `output`, or on the display in use.
+    fn surface(&self, output: Option<wl_output::WlOutput>, face: Face) -> Surface {
         let surface = self.compositor.create_surface(&self.qh);
         let viewport = self
             .viewporter
@@ -233,9 +265,13 @@ impl Window {
             .filter(|_| viewport.is_some())
             .map(|scales| scales.get_fractional_scale(&surface, &self.qh, Extra));
         // Below a fullscreen app, over the panel.
-        let layer =
-            self.layers
-                .create_layer_surface(&self.qh, surface, Layer::Top, Some("isle"), None);
+        let layer = self.layers.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Top,
+            Some("isle"),
+            output.as_ref(),
+        );
         layer.set_anchor(Anchor::TOP);
         // At the screen's very top, whatever room the panel keeps for itself.
         layer.set_exclusive_zone(-1);
@@ -246,7 +282,13 @@ impl Window {
             layer.set_input_region(Some(region.wl_region()));
         }
         layer.commit();
-        self.surface = Some(Surface {
+        Surface {
+            output,
+            face,
+            panels: HashSet::new(),
+            raise: false,
+            stale: true,
+            next: None,
             layer,
             viewport,
             fraction,
@@ -259,47 +301,195 @@ impl Window {
             keyboard: Keyboard::None,
             waits: false,
             since: Instant::now(),
+        }
+    }
+
+    /// Has the island on the displays it is to be on, no more and no fewer.
+    fn settle(&mut self) {
+        let outputs: Vec<_> = self.outputs.outputs().collect();
+        let named = |name: &str| {
+            outputs.iter().find(|output| {
+                let info = self.outputs.info(output);
+                info.and_then(|info| info.name).as_deref() == Some(name)
+            })
+        };
+        let wanted: Vec<Option<wl_output::WlOutput>> = match &self.places {
+            _ if outputs.is_empty() => Vec::new(),
+            Places::All => outputs.iter().cloned().map(Some).collect(),
+            // One unplugged: better elsewhere than nowhere.
+            Places::Name(name) => vec![named(name).cloned()],
+            Places::Active => vec![None],
+        };
+        for index in (0..self.surfaces.len()).rev() {
+            if !wanted.contains(&self.surfaces[index].output) {
+                self.remove(index);
+            }
+        }
+        for output in wanted {
+            if self.surfaces.iter().all(|s| s.output != output) {
+                let face = Face::new(&self.settings, &Now::read());
+                let surface = self.surface(output, face);
+                self.surfaces.push(surface);
+            }
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.surfaces.remove(index);
+        if index == self.home {
+            self.leave();
+            self.home = 0;
+        } else if index < self.home {
+            self.home -= 1;
+        }
+    }
+
+    /// The island closes where it is.
+    fn leave(&mut self) {
+        let now = Now::read();
+        self.island.point(None, &now);
+        self.island.close(&now);
+        self.changed();
+    }
+
+    /// Puts a surface in the place of the one at `index`: of two on one layer the later is on top, and one that names no
+    /// display goes to the one in use.
+    fn renew(&mut self, index: usize) {
+        let old = &mut self.surfaces[index];
+        let (output, face) = (old.output.take(), Face::new(&self.settings, &Now::read()));
+        let face = std::mem::replace(&mut old.face, face);
+        self.surfaces[index] = self.surface(output, face);
+    }
+
+    /// The copy at `index` becomes the island, which closes where it was; not while it is written in, unless
+    /// `pressed`. Whether the island is there now.
+    fn come(&mut self, index: usize, pressed: bool) -> bool {
+        if index != self.home {
+            if self.island.kept() && !pressed {
+                return false;
+            }
+            self.leave();
+            self.home = index;
+        }
+        true
+    }
+
+    /// From the keyboard: closes, or opens on the display in use.
+    fn toggle(&mut self, page: String) {
+        let opens = self.island.view() != View::Open;
+        if opens && self.outputs.outputs().nth(1).is_some() {
+            if self.surfaces.len() > 1 {
+                return self.probe(page);
+            }
+            if self.surfaces.first().is_some_and(|s| s.output.is_none()) {
+                self.renew(0);
+            }
+        }
+        self.island.hear(Said::Toggle(page), &Now::read());
+    }
+
+    fn probe(&mut self, page: String) {
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layers.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Background,
+            Some("isle-probe"),
+            None,
+        );
+        layer.set_anchor(Anchor::TOP);
+        layer.set_exclusive_zone(-1);
+        layer.set_size(1, 1);
+        if let Ok(region) = Region::new(&self.compositor) {
+            layer.set_input_region(Some(region.wl_region()));
+        }
+        layer.commit();
+        self.probe = Some(Probe {
+            layer,
+            buffer: None,
+            page,
+            until: Instant::now() + PROBE_FOR,
         });
+    }
+
+    /// The probe is on `output`, or nobody said where: the island opens.
+    fn probed(&mut self, output: Option<&wl_output::WlOutput>) {
+        let Some(probe) = self.probe.take() else {
+            return;
+        };
+        let there = output.and_then(|output| {
+            self.surfaces
+                .iter()
+                .position(|s| s.output.as_ref() == Some(output))
+        });
+        if let Some(index) = there {
+            self.come(index, true);
+        }
+        self.island.hear(Said::Toggle(probe.page), &Now::read());
+        self.changed();
     }
 
     /// Settings are read again as the island is reached for: a change shows without watching any file.
     fn reread(&mut self) {
-        let settings = Settings::path().map(|path| Settings::load(&path));
-        self.island
-            .set(settings.unwrap_or_default(), CosmicClock::load());
+        self.settings = Settings::path()
+            .map(|path| Settings::load(&path))
+            .unwrap_or_default();
+        self.island.set(self.settings.clone(), CosmicClock::load());
+        let places = self.settings.places();
+        if places != self.places {
+            self.places = places;
+            self.settle();
+        }
     }
 
     fn changed(&mut self) {
-        self.stale = true;
+        for surface in &mut self.surfaces {
+            surface.stale = true;
+        }
     }
 
     /// Does what is due and draws what changed.
     fn turn(&mut self) {
         let now = Now::read();
+        if std::mem::take(&mut self.unsettled) {
+            self.settle();
+        }
+        if self.probe.as_ref().is_some_and(|p| p.until <= now.steady) {
+            self.probed(None);
+        }
+        if self.island.due(&now).is_some_and(|at| at <= now.steady) {
+            self.changed();
+        }
         self.island.tick(&now);
-        // Of two windows on one layer the later is on top: a new one goes over the panel. Not under someone's hands.
-        if self.raise && self.island.view() == View::Closed {
-            self.raise = false;
-            self.surface = None;
-            self.open_surface();
+        // Under a panel that came later; but not taken from under someone's hands.
+        if self.island.view() == View::Closed {
+            for index in 0..self.surfaces.len() {
+                if self.surfaces[index].raise {
+                    self.renew(index);
+                }
+            }
         }
-        let waits = self.surface.as_ref().is_none_or(|s| !s.ready || s.waits);
         // Nobody sees what no display takes.
-        let out = self
-            .surface
-            .as_ref()
-            .filter(|s| s.waits)
-            .map(|s| s.since + UNSEEN_AFTER);
-        self.island
-            .cover(out.is_some_and(|at| at <= now.steady), &now);
-        let due = self.next.is_none_or(|at| at <= now.steady);
-        self.stale |= due;
-        if waits {
-            let out = out.filter(|at| *at > now.steady);
-            self.next = self.island.due(&now).into_iter().chain(out).min();
-        } else if self.stale {
-            self.next = self.draw(&now);
+        let unseen = |s: &Surface| s.unseen().is_some_and(|at| at <= now.steady);
+        let covered = !self.surfaces.is_empty() && self.surfaces.iter().all(unseen);
+        if self.island.cover(covered, &now) {
+            self.changed();
         }
+        let mut next = self.island.due(&now);
+        let probe = self.probe.as_ref().map(|probe| probe.until);
+        for index in 0..self.surfaces.len() {
+            let surface = &mut self.surfaces[index];
+            if !surface.ready || surface.waits {
+                let out = surface.unseen().filter(|at| *at > now.steady);
+                next = next.into_iter().chain(out).min();
+                continue;
+            }
+            if surface.stale || surface.next.is_some_and(|at| at <= now.steady) {
+                self.draw(index, &now);
+            }
+            next = next.into_iter().chain(self.surfaces[index].next).min();
+        }
+        self.next = next.into_iter().chain(probe).min();
         self.keyboard_mode();
         self.point();
         for call in self.island.calls() {
@@ -310,11 +500,14 @@ impl Window {
         }
     }
 
-    fn draw(&mut self, now: &Now) -> Option<Instant> {
-        let surface = self.surface.as_mut()?;
+    fn draw(&mut self, index: usize, now: &Now) {
+        let itself = index == self.home;
+        let surface = &mut self.surfaces[index];
         let scale = surface.scale;
-        let (bounds, next) = self.island.draw(scale, now);
-        self.stale = false;
+        let (bounds, next) = self.island.draw(&mut surface.face, itself, scale, now);
+        // With `frame`, the display's next one draws it on.
+        surface.stale = next.frame;
+        surface.next = next.at;
         let size = (
             (WIDTH * scale).round() as i32,
             (HEIGHT * scale).round() as i32,
@@ -341,14 +534,16 @@ impl Window {
                     }
                     Err(err) => {
                         warn!("no memory for the island's picture: {err}");
-                        return Some(now.steady + Duration::from_secs(1));
+                        surface.next = Some(now.steady + Duration::from_secs(1));
+                        return;
                     }
                 }
             }
         };
         let drawn = &mut surface.buffers[index];
         if let Some(pixels) = self.pool.canvas(&drawn.buffer) {
-            self.island
+            surface
+                .face
                 .put(pixels, size.0 as usize * 4, union(drawn.part, part));
         }
         drawn.part = part;
@@ -390,29 +585,26 @@ impl Window {
                 .as_ref()
                 .map(|overlaps| overlaps.notify_on_overlap(shell, &self.qh, Extra));
         }
-        if next.frame {
-            // The display's next frame draws it on.
-            self.stale = true;
-            return self.island.due(now);
-        }
-        next.at
     }
 
     fn keyboard_mode(&mut self) {
-        let wanted = self.island.keyboard();
-        let Some(surface) = self.surface.as_mut().filter(|s| s.ready) else {
-            return;
-        };
-        if surface.keyboard == wanted {
-            return;
+        for (index, surface) in self.surfaces.iter_mut().enumerate() {
+            let wanted = if index == self.home {
+                self.island.keyboard()
+            } else {
+                Keyboard::None
+            };
+            if !surface.ready || surface.keyboard == wanted {
+                continue;
+            }
+            surface.keyboard = wanted;
+            surface.layer.set_keyboard_interactivity(match wanted {
+                Keyboard::None => KeyboardInteractivity::None,
+                Keyboard::Click => KeyboardInteractivity::OnDemand,
+                Keyboard::Now => KeyboardInteractivity::Exclusive,
+            });
+            surface.layer.commit();
         }
-        surface.keyboard = wanted;
-        surface.layer.set_keyboard_interactivity(match wanted {
-            Keyboard::None => KeyboardInteractivity::None,
-            Keyboard::Click => KeyboardInteractivity::OnDemand,
-            Keyboard::Now => KeyboardInteractivity::Exclusive,
-        });
-        surface.layer.commit();
     }
 
     /// The pointer's shape, as what is under it asks.
@@ -434,10 +626,15 @@ impl Window {
         }
     }
 
+    fn which(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
+        self.surfaces
+            .iter()
+            .position(|s| s.layer.wl_surface() == surface)
+    }
+
+    /// Whether `surface` is the island itself, not a copy.
     fn ours(&self, surface: &wl_surface::WlSurface) -> bool {
-        self.surface
-            .as_ref()
-            .is_some_and(|s| s.layer.wl_surface() == surface)
+        self.which(surface) == Some(self.home)
     }
 
     fn pressed(&mut self, event: KeyEvent) {
@@ -447,14 +644,14 @@ impl Window {
         }
     }
 
-    fn rescale(&mut self, scale: f32) {
-        if let Some(surface) = &mut self.surface
+    fn rescale(&mut self, which: impl Fn(&Surface) -> bool, scale: f32) {
+        if let Some(surface) = self.surfaces.iter_mut().find(|s| which(s))
             && surface.scale != scale
         {
             surface.scale = scale;
             // The display's next frame would come at the old one.
             surface.waits = false;
-            self.stale = true;
+            surface.stale = true;
         }
     }
 }
@@ -544,9 +741,10 @@ impl CompositorHandler for Window {
         factor: i32,
     ) {
         // Only where COSMIC gives no finer one.
-        if self.ours(surface) && self.surface.as_ref().is_some_and(|s| s.fraction.is_none()) {
-            self.rescale(factor as f32);
-        }
+        self.rescale(
+            |s| s.layer.wl_surface() == surface && s.fraction.is_none(),
+            factor as f32,
+        );
     }
 
     fn transform_changed(
@@ -565,12 +763,8 @@ impl CompositorHandler for Window {
         surface: &wl_surface::WlSurface,
         _: u32,
     ) {
-        if let Some(ours) = self
-            .surface
-            .as_mut()
-            .filter(|s| s.layer.wl_surface() == surface)
-        {
-            ours.waits = false;
+        if let Some(index) = self.which(surface) {
+            self.surfaces[index].waits = false;
         }
     }
 
@@ -578,9 +772,12 @@ impl CompositorHandler for Window {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if (self.probe.as_ref()).is_some_and(|probe| probe.layer.wl_surface() == surface) {
+            self.probed(Some(output));
+        }
     }
 
     fn surface_leave(
@@ -599,39 +796,58 @@ impl OutputHandler for Window {
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
-        if self.surface.is_none() {
-            self.open_surface();
-        }
+        self.settle();
     }
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        if let Some(index) = (self.surfaces.iter()).position(|s| s.output.as_ref() == Some(&output))
+        {
+            self.remove(index);
+        }
+        self.unsettled = true;
+    }
 }
 
 impl LayerShellHandler for Window {
-    /// Its display went: it moves to another, now or once there is one.
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.surface = None;
-        self.island.point(None, &Now::read());
-        self.island.close(&Now::read());
-        if self.outputs.outputs().next().is_some() {
-            self.open_surface();
-        }
+    /// Its display went. One that named none moves to another, now or once there is one.
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        let Some(index) = self.which(layer.wl_surface()) else {
+            return;
+        };
+        self.unsettled |= self.surfaces[index].output.is_none();
+        self.remove(index);
     }
 
     fn configure(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &LayerSurface,
+        layer: &LayerSurface,
         _: LayerSurfaceConfigure,
         _: u32,
     ) {
-        if let Some(surface) = &mut self.surface {
-            surface.ready = true;
+        if let Some(index) = self.which(layer.wl_surface()) {
+            self.surfaces[index].ready = true;
+            self.surfaces[index].stale = true;
+        } else if let Some(probe) = self.probe.as_mut().filter(|probe| probe.layer == *layer)
+            && probe.buffer.is_none()
+            && let Ok((buffer, pixels)) = self.pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888)
+        {
+            pixels.fill(0);
+            let surface = layer.wl_surface();
+            if buffer.attach_to(surface).is_ok() {
+                surface.damage_buffer(0, 0, 1, 1);
+                layer.commit();
+                probe.buffer = Some(buffer);
+            }
         }
-        self.changed();
     }
 }
 
@@ -806,14 +1022,23 @@ impl PointerHandler for Window {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if !self.ours(&event.surface) {
+            let Some(index) = self.which(&event.surface) else {
+                continue;
+            };
+            let goes = matches!(event.kind, PointerEventKind::Leave { .. });
+            let pressed = matches!(event.kind, PointerEventKind::Press { .. });
+            if let (PointerEventKind::Enter { serial }, Some(pointer)) =
+                (&event.kind, &mut self.pointer)
+            {
+                pointer.entered = *serial;
+            }
+            if index != self.home && (goes || !self.come(index, pressed)) {
                 continue;
             }
             let at = (event.position.0 as f32, event.position.1 as f32);
             match &event.kind {
-                PointerEventKind::Enter { serial } => {
+                PointerEventKind::Enter { .. } => {
                     if let Some(pointer) = &mut self.pointer {
-                        pointer.entered = *serial;
                         // Not what it is over: its shape is to be set.
                         pointer.over = Some(Over::Words);
                     }
@@ -834,6 +1059,8 @@ impl PointerHandler for Window {
                         RIGHT => Button::Right,
                         _ => continue,
                     };
+                    // A press may be the first heard of the pointer here.
+                    self.island.point(Some(at), &Now::read());
                     self.island.press(button, &Now::read());
                 }
                 PointerEventKind::Release { button: LEFT, .. } => {
@@ -893,14 +1120,17 @@ impl Dispatch2<WpFractionalScaleV1, Window> for Extra {
     fn event(
         &self,
         window: &mut Window,
-        _: &WpFractionalScaleV1,
+        object: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
         _: &Connection,
         _: &QueueHandle<Window>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             // In 120ths.
-            window.rescale(scale as f32 / 120.0);
+            window.rescale(
+                |s| s.fraction.as_ref() == Some(object),
+                scale as f32 / 120.0,
+            );
         }
     }
 }
@@ -924,12 +1154,17 @@ impl Dispatch2<ZcosmicOverlapNotificationV1, Window> for Extra {
     fn event(
         &self,
         window: &mut Window,
-        _: &ZcosmicOverlapNotificationV1,
+        object: &ZcosmicOverlapNotificationV1,
         event: zcosmic_overlap_notification_v1::Event,
         _: &Connection,
         _: &QueueHandle<Window>,
     ) {
         use zcosmic_overlap_notification_v1::Event;
+        let Some(surface) =
+            (window.surfaces.iter_mut()).find(|s| s.overlap.as_ref() == Some(object))
+        else {
+            return;
+        };
         match event {
             Event::LayerEnter {
                 identifier,
@@ -938,10 +1173,10 @@ impl Dispatch2<ZcosmicOverlapNotificationV1, Window> for Extra {
                 layer: WEnum::Value(WlrLayer::Top),
                 ..
             } if exclusive != 0 || namespace == "Panel" => {
-                window.raise |= window.panels.insert(identifier);
+                surface.raise |= surface.panels.insert(identifier);
             }
             Event::LayerLeave { identifier } => {
-                window.panels.remove(&identifier);
+                surface.panels.remove(&identifier);
             }
             _ => {}
         }

@@ -238,6 +238,7 @@ impl Springs {
         );
         let mut moves = false;
         for (spring, to) in self.all().into_iter().zip(to) {
+            spring.set_pace(gentle(motion::pace()));
             if still {
                 spring.reset(f64::from(to));
             } else {
@@ -256,8 +257,7 @@ pub struct Island {
     cosmic: CosmicClock,
     ui: Ui,
     art: Option<Art>,
-    views: Views<View>,
-    springs: Springs,
+    view: View,
     /// The page going as another comes: which, how far along, and whether the new one comes from the right.
     turning: Option<(Page, Ease, bool)>,
     alert: Option<Shown>,
@@ -288,27 +288,83 @@ pub struct Island {
     quiet: fn() -> bool,
     calls: Vec<Call>,
     chime: bool,
+}
+
+/// The island as one display shows it: how far it has grown there, and its picture at that display's scale. What it
+/// says is the same on each; only one of them, the island itself, opens.
+pub struct Face {
+    views: Views<View>,
+    springs: Springs,
+    pill: bool,
     layer: Option<Pixmap>,
     mask: Option<Mask>,
+}
+
+impl Face {
+    pub fn new(settings: &Settings, now: &Now) -> Self {
+        let pill = settings.island_shape == Shape::Pill;
+        let (look, width) = if pill {
+            (PILL, PILL_LEAST)
+        } else {
+            (NOTCH, NOTCH_LEAST)
+        };
+        Self {
+            views: Views::new(View::Closed, now.steady),
+            springs: Springs::new(width, look),
+            pill,
+            layer: None,
+            mask: None,
+        }
+    }
+
+    fn outline(&self) -> Outline {
+        let s = &self.springs;
+        let (middle, half) = (f64::from(WIDTH) / 2.0, s.width.value / 2.0);
+        Outline {
+            left: middle - half,
+            right: middle + half,
+            bottom: s.gap.value + s.height.value,
+            radius: s.radius.value,
+            shoulder: s.shoulder.value,
+            pill: self.pill.then_some((s.gap.value, s.radius.value)),
+            split: None,
+        }
+    }
+
+    /// The island as the display takes it: black in its outline, what was drawn on top, nothing round it. `into` is
+    /// the window's pixels (`stride` bytes a row); only `part` of it (px) is written.
+    pub fn put(&self, into: &mut [u8], stride: usize, part: [u32; 4]) {
+        let (Some(layer), Some(mask)) = (&self.layer, &self.mask) else {
+            return;
+        };
+        let width = layer.width() as usize;
+        let [l, t, r, b] = part.map(|v| v as usize);
+        let (r, b) = (r.min(width), b.min(layer.height() as usize));
+        for y in t..b {
+            let row = &mut into[y * stride..][..width * 4];
+            let from = &layer.data()[y * width * 4..][..width * 4];
+            let cover = &mask.data()[y * width..][..width];
+            for x in l..r {
+                let share = u32::from(cover[x]);
+                let of = |c: u8| ((u32::from(c) * share + 127) / 255) as u8;
+                let px = &from[x * 4..x * 4 + 4];
+                // Little-endian ARGB: blue first.
+                row[x * 4..x * 4 + 4].copy_from_slice(&[of(px[2]), of(px[1]), of(px[0]), cover[x]]);
+            }
+        }
+    }
 }
 
 impl Island {
     pub fn new(settings: Settings, cosmic: CosmicClock, now: &Now) -> Self {
         motion::set_motion_time(settings.island_motion_ms);
-        let notch = settings.island_shape == Shape::Notch;
-        let (look, width) = if notch {
-            (NOTCH, NOTCH_LEAST)
-        } else {
-            (PILL, PILL_LEAST)
-        };
         Self {
             model: Model::default(),
             settings,
             cosmic,
             ui: Ui::default(),
             art: Some(Art::new()),
-            views: Views::new(View::Closed, now.steady),
-            springs: Springs::new(width, look),
+            view: View::Closed,
             turning: None,
             alert: None,
             waiting: VecDeque::new(),
@@ -329,8 +385,6 @@ impl Island {
             quiet: || Notices::load().do_not_disturb,
             calls: Vec::new(),
             chime: false,
-            layer: None,
-            mask: None,
         }
     }
 
@@ -340,9 +394,6 @@ impl Island {
             return;
         }
         motion::set_motion_time(settings.island_motion_ms);
-        for spring in self.springs.all() {
-            spring.set_pace(gentle(motion::pace()));
-        }
         self.settings = settings;
         self.cosmic = cosmic;
         if self.model.service {
@@ -374,7 +425,7 @@ impl Island {
     }
 
     pub fn view(&self) -> View {
-        self.views.shown
+        self.view
     }
 
     #[cfg(test)]
@@ -390,6 +441,11 @@ impl Island {
     /// Whether to play the chime now.
     pub fn chimes(&mut self) -> bool {
         std::mem::take(&mut self.chime) && self.settings.chimes
+    }
+
+    /// Whether it is open with the keyboard in it: the pointer passing elsewhere doesn't take it away.
+    pub fn kept(&self) -> bool {
+        self.view == View::Open && (self.held || self.focused)
     }
 
     pub fn keyboard(&self) -> Keyboard {
@@ -578,14 +634,15 @@ impl Island {
                 .map(|reading| Moving::towards(reading, None, now.steady)),
             alert,
         });
-        self.show(View::Alert, true, now);
+        self.view = View::Alert;
     }
 
     /// Whether the island is out of sight, under a fullscreen window. What would be said waits for it to be back, and
     /// what was on show starts over; a level is stale by then.
-    pub fn cover(&mut self, covered: bool, now: &Now) {
+    /// Whether that is news.
+    pub fn cover(&mut self, covered: bool, now: &Now) -> bool {
         if self.covered == covered {
-            return;
+            return false;
         }
         self.covered = covered;
         if !covered {
@@ -602,6 +659,7 @@ impl Island {
                 shown.left = shown.alert.length;
             }
         }
+        true
     }
 
     /// A notification that needs no showing any more.
@@ -636,7 +694,7 @@ impl Island {
         self.opens = None;
         if self.view() == View::Alert {
             if self.waiting.is_empty() {
-                self.show(View::Closed, false, now);
+                self.view = View::Closed;
             } else {
                 self.next_alert(now);
             }
@@ -644,14 +702,6 @@ impl Island {
     }
 
     // Opening and closing.
-
-    fn show(&mut self, view: View, growing: bool, now: &Now) {
-        if self.settings.reduce_motion {
-            self.views.put(view, now.steady);
-        } else {
-            self.views.show(view, growing, now.steady);
-        }
-    }
 
     /// From the keyboard: opens on `page`, turns to it, or closes when it is there.
     fn toggle(&mut self, page: Option<Page>, now: &Now) {
@@ -692,7 +742,7 @@ impl Island {
         self.opens = None;
         self.closes = None;
         self.song = None;
-        self.show(View::Open, true, now);
+        self.view = View::Open;
         self.watch();
     }
 
@@ -706,7 +756,7 @@ impl Island {
         self.opens = None;
         self.seeking = None;
         self.ui.focus = None;
-        self.show(View::Closed, false, now);
+        self.view = View::Closed;
         self.watch();
         self.next_alert(now);
     }
@@ -854,7 +904,7 @@ impl Island {
         if self.view() != View::Open {
             return;
         }
-        let top = self.look().gap + HEADER;
+        let top = self.look(self.view).gap + HEADER;
         if self.pointer.is_some_and(|(_, y)| y < top) {
             // One page a click of the wheel; fingers would run through them all.
             if notch {
@@ -1119,7 +1169,7 @@ impl Island {
     }
 
     /// When something is next due or changes by itself; unseen (a fullscreen app is over it), only what is due.
-    fn wakes(&self, now: &Now, frame: bool, seen: bool) -> Next {
+    fn wakes(&self, view: View, now: &Now, frame: bool, seen: bool) -> Next {
         let mut at: Option<Instant> = None;
         let mut by = |when: Instant| at = Some(at.map_or(when, |at| at.min(when)));
         let in_ms = |ms: i64| now.steady + Duration::from_millis(ms.max(1) as u64);
@@ -1141,8 +1191,8 @@ impl Island {
         ))));
 
         // The timer's seconds, wherever it shows.
-        let page = |page: Page| self.view() == View::Open && self.ui.page == page;
-        let timer_shows = self.view() == View::Closed || page(Page::Timer) || page(Page::Home);
+        let page = |page: Page| view == View::Open && self.ui.page == page;
+        let timer_shows = view == View::Closed || page(Page::Timer) || page(Page::Home);
         if let Some(view) = self.model.timer.as_ref().filter(|view| view.running)
             && timer_shows
             && seen
@@ -1152,7 +1202,7 @@ impl Island {
         }
         let song = &self.model.playing;
         if song.playing() && seen {
-            if self.view() == View::Closed && !self.idle && !self.settings.reduce_motion {
+            if view == View::Closed && !self.idle && !self.settings.reduce_motion {
                 by(now.steady + BARS_EVERY);
             }
             if page(Page::Music) {
@@ -1187,7 +1237,7 @@ impl Island {
 
     /// When something is next due while nothing can be drawn.
     pub fn due(&self, now: &Now) -> Option<Instant> {
-        self.wakes(now, false, false).at
+        self.wakes(self.view, now, false, false).at
     }
 
     /// Whether the sung line is still sliding to its place.
@@ -1209,9 +1259,9 @@ impl Island {
 
     // Drawing.
 
-    fn look(&self) -> Look {
+    fn look(&self, view: View) -> Look {
         let notch = self.settings.island_shape == Shape::Notch;
-        match (self.view(), notch) {
+        match (view, notch) {
             (View::Closed, true) => NOTCH,
             (View::Closed, false) => PILL,
             (View::Alert, true) => NOTCH_ALERT,
@@ -1227,62 +1277,75 @@ impl Island {
         }
     }
 
-    /// Draws the island at `scale`; what of the window it takes (px), and when to draw it next.
-    pub fn draw(&mut self, scale: f32, now: &Now) -> (Rect, Next) {
+    /// Draws the island as `face` shows it, at `scale`; what of the window it takes (px), and when to draw it next.
+    /// `itself`: not a copy on another display, which stays closed while the island is open.
+    pub fn draw(&mut self, face: &mut Face, itself: bool, scale: f32, now: &Now) -> (Rect, Next) {
+        let view = match self.view {
+            View::Open if !itself => View::Closed,
+            view => view,
+        };
+        let still = self.settings.reduce_motion;
+        if still {
+            face.views.put(view, now.steady);
+        } else {
+            face.views.show(view, view != View::Closed, now.steady);
+        }
+        face.pill = self.settings.island_shape == Shape::Pill;
+
         let (w, h) = (
             (WIDTH * scale).round() as u32,
             (HEIGHT * scale).round() as u32,
         );
-        if self
+        if face
             .layer
             .as_ref()
             .is_none_or(|l| (l.width(), l.height()) != (w, h))
         {
-            self.layer = Pixmap::new(w, h);
-            self.mask = Mask::new(w, h);
+            face.layer = Pixmap::new(w, h);
+            face.mask = Mask::new(w, h);
         }
-        let (Some(mut layer), Some(mut mask)) = (self.layer.take(), self.mask.take()) else {
-            return (Rect::default(), self.wakes(now, false, true));
+        let (Some(mut layer), Some(mut mask)) = (face.layer.take(), face.mask.take()) else {
+            return (Rect::default(), self.wakes(view, now, false, true));
         };
-        self.views.prune(now.steady);
+        face.views.prune(now.steady);
         self.turning = self
             .turning
             .take()
             .filter(|(_, ease, _)| !ease.done(now.steady));
 
         layer.fill(tiny_skia::Color::TRANSPARENT);
-        self.targets.clear();
-        let mut targets = std::mem::take(&mut self.targets);
+        let mut targets = Vec::new();
         let mut art = self.art.take().unwrap_or_else(Art::new);
         let mut canvas = Canvas {
             layer: &mut layer,
             art: &mut art,
             scale,
-            pointer: self.pointer,
+            pointer: self.pointer.filter(|_| itself),
             targets: &mut targets,
             shift: (0.0, 0.0),
             alpha: 1.0,
             clip: None,
         };
 
-        let look = self.look();
-        let width = self.width(&mut canvas, now);
-        let still = self.settings.reduce_motion;
-        let moves = self.springs.step(width, look, now.steady, still);
+        let look = self.look(view);
+        let width = self.width(&mut canvas, view, now);
+        let moves = face.springs.step(width, look, now.steady, still);
 
         let mut views = Vec::new();
-        self.views.each_into(now.steady, &mut views);
+        face.views.each_into(now.steady, &mut views);
         for (view, alpha, y, _) in views {
             canvas.alpha = alpha as f32;
-            canvas.shift = (0.0, y as f32 + self.springs.gap.value as f32);
+            canvas.shift = (0.0, y as f32 + face.springs.gap.value as f32);
             if canvas.alpha > 0.0 {
                 self.draw_view(&mut canvas, view, now);
             }
         }
         self.art = Some(art);
-        self.targets = targets;
+        if itself {
+            self.targets = targets;
+        }
 
-        let outline = self.outline();
+        let outline = face.outline();
         let (l, t, r, b) = outline.bounds();
         let bounds = Rect::new(l as f32, t as f32, (r - l) as f32, (b - t) as f32);
         mask.clear();
@@ -1290,61 +1353,22 @@ impl Island {
             let at = Transform::from_scale(scale, scale);
             mask.fill_path(&path, FillRule::Winding, true, at);
         }
-        self.layer = Some(layer);
-        self.mask = Some(mask);
+        face.layer = Some(layer);
+        face.mask = Some(mask);
         let frame = moves
-            || self.turning.is_some()
-            || self.views.end() > now.steady
-            || self.lyrics_slide(now)
+            || face.views.end() > now.steady
+            || (itself && (self.turning.is_some() || self.lyrics_slide(now)))
             || self
                 .alert
                 .as_ref()
                 .and_then(|shown| shown.moving.as_ref())
                 .is_some_and(|moving| !moving.done(now.steady));
-        (bounds, self.wakes(now, frame, true))
-    }
-
-    fn outline(&self) -> Outline {
-        let s = &self.springs;
-        let (middle, half) = (f64::from(WIDTH) / 2.0, s.width.value / 2.0);
-        Outline {
-            left: middle - half,
-            right: middle + half,
-            bottom: s.gap.value + s.height.value,
-            radius: s.radius.value,
-            shoulder: s.shoulder.value,
-            pill: (self.settings.island_shape == Shape::Pill)
-                .then_some((s.gap.value, s.radius.value)),
-            split: None,
-        }
-    }
-
-    /// The island as the display takes it: black in its outline, what was drawn on top, nothing round it. `into` is
-    /// the window's pixels (`stride` bytes a row); only `part` of it (px) is written.
-    pub fn put(&self, into: &mut [u8], stride: usize, part: [u32; 4]) {
-        let (Some(layer), Some(mask)) = (&self.layer, &self.mask) else {
-            return;
-        };
-        let width = layer.width() as usize;
-        let [l, t, r, b] = part.map(|v| v as usize);
-        let (r, b) = (r.min(width), b.min(layer.height() as usize));
-        for y in t..b {
-            let row = &mut into[y * stride..][..width * 4];
-            let from = &layer.data()[y * width * 4..][..width * 4];
-            let cover = &mask.data()[y * width..][..width];
-            for x in l..r {
-                let share = u32::from(cover[x]);
-                let of = |c: u8| ((u32::from(c) * share + 127) / 255) as u8;
-                let px = &from[x * 4..x * 4 + 4];
-                // Little-endian ARGB: blue first.
-                row[x * 4..x * 4 + 4].copy_from_slice(&[of(px[2]), of(px[1]), of(px[0]), cover[x]]);
-            }
-        }
+        (bounds, self.wakes(view, now, frame, true))
     }
 
     /// How wide the island is to be.
-    fn width(&mut self, c: &mut Draw, now: &Now) -> f32 {
-        match self.view() {
+    fn width(&mut self, c: &mut Draw, view: View, now: &Now) -> f32 {
+        match view {
             View::Open => self.open_width(),
             View::Alert => match &mut self.alert {
                 Some(shown) => {
@@ -1681,19 +1705,39 @@ mod tests {
         }
     }
 
+    /// The island and the one display it is on.
+    struct OnDisplay {
+        island: Island,
+        face: Face,
+    }
+
+    impl std::ops::Deref for OnDisplay {
+        type Target = Island;
+        fn deref(&self) -> &Island {
+            &self.island
+        }
+    }
+
+    impl std::ops::DerefMut for OnDisplay {
+        fn deref_mut(&mut self) -> &mut Island {
+            &mut self.island
+        }
+    }
+
     fn told(island: &mut Island, interface: &str, name: &str, json: String, now: &Now) {
         let said = Said::Property(interface.into(), name.into(), json);
         island.hear(said, now);
     }
 
     /// An island whose isled has a little of everything.
-    fn island(settings: Settings) -> Island {
+    fn island(settings: Settings) -> OnDisplay {
         let now = at(0);
         let cosmic = CosmicClock {
             military: true,
             seconds: false,
             first_weekday: 1,
         };
+        let face = Face::new(&settings, &now);
         let mut island = Island::new(settings, cosmic, &now);
         island.quiet = || false;
         island.hear(Said::Service(true), &now);
@@ -1734,7 +1778,7 @@ mod tests {
             {"path":"/c","name":"Keyboard K3","icon":"input-keyboard","battery":null}]}"#;
         told(&mut island, "System1", "State", system.into(), &now);
         island.calls();
-        island
+        OnDisplay { island, face }
     }
 
     fn song(title: &str, ms: i64) -> String {
@@ -1755,20 +1799,24 @@ mod tests {
         )
     }
 
+    fn picture(shown: &mut OnDisplay, now: &Now) -> (Rect, Next) {
+        shown.island.draw(&mut shown.face, true, 1.0, now)
+    }
+
     /// Draws until the island is at rest, from `ms` on; when that was. `ISLE_PICTURES` keeps the last picture there.
-    fn settle(island: &mut Island, ms: u64, name: &str) -> u64 {
+    fn settle(shown: &mut OnDisplay, ms: u64, name: &str) -> u64 {
         let mut at_ms = ms;
         for _ in 0..400 {
             let now = at(at_ms);
-            island.tick(&now);
-            let (bounds, next) = island.draw(scale(), &now);
+            shown.island.tick(&now);
+            let (bounds, next) = shown.island.draw(&mut shown.face, true, scale(), &now);
             assert!(
                 bounds.x >= 0.0 && bounds.right() <= WIDTH,
                 "{name}: {bounds:?}"
             );
             assert!(bounds.bottom() <= HEIGHT, "{name}: {bounds:?}");
             if !next.frame {
-                keep(island, name);
+                keep(&shown.face, name);
                 return at_ms;
             }
             at_ms += 8;
@@ -1785,13 +1833,13 @@ mod tests {
         }
     }
 
-    fn keep(island: &Island, name: &str) {
+    fn keep(face: &Face, name: &str) {
         let Some(folder) = std::env::var_os("ISLE_PICTURES") else {
             return;
         };
         let (w, h) = ((WIDTH * 2.0) as u32, (HEIGHT * 2.0) as u32);
         let mut pixels = vec![0; (w * h * 4) as usize];
-        island.put(&mut pixels, w as usize * 4, [0, 0, w, h]);
+        face.put(&mut pixels, w as usize * 4, [0, 0, w, h]);
         let mut picture = Pixmap::new(w, h).unwrap();
         picture.fill(tiny_skia::Color::from_rgba8(70, 95, 130, 255));
         for (to, px) in picture
@@ -2016,11 +2064,11 @@ mod tests {
         island.hear(volume(0.4), &at(1000));
         assert_eq!(title(&island), Some("Volume"));
         let ms = settle(&mut island, 1000, "alert-volume");
-        let width = island.springs.width.value;
+        let width = island.face.springs.width.value;
         // Louder: the same one goes on, no wider, for as long again.
         island.hear(volume(1.0), &at(ms));
         settle(&mut island, ms, "alert-volume-full");
-        assert_eq!(island.springs.width.value, width);
+        assert_eq!(island.face.springs.width.value, width);
         island.tick(&at(ms + 1499));
         assert_eq!(title(&island), Some("Volume"));
         // The notification comes back after it.
@@ -2124,6 +2172,30 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_says_the_same_but_never_opens() {
+        let mut shown = island(Settings::default());
+        let mut copy = Face::new(&Settings::default(), &at(0));
+        let mut both = |shown: &mut OnDisplay, from: u64| {
+            let mut wide = (0.0, 0.0);
+            for ms in 0..250 {
+                let now = at(from + ms * 8);
+                let ours = shown.island.draw(&mut shown.face, true, 1.0, &now).0;
+                let other = shown.island.draw(&mut copy, false, 1.0, &now).0;
+                wide = (ours.w, other.w);
+            }
+            wide
+        };
+        shown.hear(note(1, "Mo"), &at(0));
+        let (ours, other) = both(&mut shown, 0);
+        assert!(ours == other && ours > 280.0);
+        shown.hear(Said::Toggle("music".into()), &at(2100));
+        let (ours, other) = both(&mut shown, 2100);
+        assert!(ours > OPEN_WIDTH && other < 280.0, "{ours} {other}");
+        // Only what the island itself shows can be pressed.
+        assert!(!shown.targets.is_empty());
+    }
+
+    #[test]
     fn being_offline_is_taken_back() {
         let mut island = island(Settings::default());
         island.hear(
@@ -2195,7 +2267,7 @@ mod tests {
         let json = format!(r#"[{{"id":7,"text":"Take the bread out","due_ms":{due}}}]"#);
         told(&mut island, "Reminders1", "Items", json, &at(0));
         island.rest(true, &at(1000));
-        let (_, next) = island.draw(1.0, &at(1000));
+        let (_, next) = picture(&mut island, &at(1000));
         assert!(next.at.unwrap() <= at(5000).steady);
         island.tick(&at(5000));
         assert_eq!(island.view(), View::Alert);
@@ -2224,11 +2296,14 @@ mod tests {
 
     #[test]
     fn at_rest_it_draws_only_as_the_clock_ticks() {
-        let mut island = Island::new(Settings::default(), CosmicClock::load(), &at(0));
+        let mut island = OnDisplay {
+            island: Island::new(Settings::default(), CosmicClock::load(), &at(0)),
+            face: Face::new(&Settings::default(), &at(0)),
+        };
         island.cosmic.seconds = false;
         island.hear(Said::Service(true), &at(0));
         let ms = settle(&mut island, 0, "clock");
-        let (_, next) = island.draw(1.0, &at(ms));
+        let (_, next) = picture(&mut island, &at(ms));
         let wait = next.at.unwrap() - at(ms).steady;
         assert!(wait > Duration::from_secs(55), "{wait:?}");
     }
@@ -2241,7 +2316,7 @@ mod tests {
         };
         let mut island = island(settings);
         settle(&mut island, 0, "pill");
-        let (bounds, _) = island.draw(1.0, &at(9000));
+        let (bounds, _) = picture(&mut island, &at(9000));
         assert_eq!((bounds.y, bounds.h), (3.0, 28.0));
         island.hear(Said::Toggle("music".into()), &at(9000));
         settle(&mut island, 9000, "pill-music");
@@ -2255,7 +2330,7 @@ mod tests {
         };
         let mut island = island(settings);
         island.hear(Said::Toggle("music".into()), &at(0));
-        let (bounds, next) = island.draw(1.0, &at(0));
+        let (bounds, next) = picture(&mut island, &at(0));
         assert!(!next.frame);
         assert_eq!(bounds.w, OPEN_WIDTH + 2.0 * NOTCH_OPEN.shoulder);
     }

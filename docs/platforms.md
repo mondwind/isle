@@ -338,12 +338,18 @@ nothing of COSMIC's is changed. `scripts/install-cosmic.sh` builds and installs 
   (Isle's own events) and Devices; alerts for the volume, the brightness, notifications, power, a low battery, a lost
   network, Bluetooth, a new song, the timer, reminders and events; the notch and the pill, in black.
 - **What it hasn't yet.** A Notifications page and buttons on notifications, calls, the Shelf and the clipboard, phone sharing, app
-  usage, AI usage, agents and the assistant, Glass, a settings window, more than one display, and input methods. Those
+  usage, AI usage, agents and the assistant, Glass, a settings window, and input methods. Those
   `isled` answers GNOME Shell alone (see [dbus-api.md](dbus-api.md)) need it to know the island on COSMIC first.
 - **Its window.** One layer-shell surface the size of the open island, see-through round it and never resized, so
   nothing is laid out while the island moves; only the island takes the pointer. It is on the `top` layer: over the
   panel, under a fullscreen app. Of two surfaces on a layer the later is on top, so when a panel comes after the island
   (COSMIC tells with `zcosmic_overlap_notify_v1`) the island makes its surface anew.
+- **Displays.** COSMIC knows no main display, so the island is where COSMIC's panel is (every display, unless Settings →
+  Desktop → Panel says otherwise): with `"island-monitor": "primary"`, the default. `"all"` is every display whatever the
+  panel does, `"active"` the one in use. As on GNOME only one of them is the island; the others are copies, with the
+  same clock and alerts, and the pointer coming onto one makes it the island. Opened from the keyboard it opens on the
+  display in use, which COSMIC tells by where it puts a surface that names none. A display plugged in or out gains or
+  loses its own at once, and each is drawn at its display's scale.
 - **Notifications** stay COSMIC's: its service gets them, answers for them and lists them in the panel. The island
   listens beside it (D-Bus monitoring) and shows each as it comes only where COSMIC is set to show none itself, so none
   shows twice: `isle-cosmic --notifications isle` sets COSMIC's `max_notifications` to 0, `--notifications cosmic` puts
@@ -361,7 +367,7 @@ nothing of COSMIC's is changed. `scripts/install-cosmic.sh` builds and installs 
 - **The clock** is written as COSMIC's own is set (Settings → Time & Language), and the week starts on its day. COSMIC's
   clock applet is in the middle of the panel, under the island: take it out of the panel's applets.
 - **Settings** are GNOME's by the same names, in `~/.config/isle/cosmic.json`, read as the island is reached for. For
-  example `{"island-shape": "pill", "open-on": "click", "devices-page": true}`. It knows `island-shape`, `open-on`,
+  example `{"island-shape": "pill", "open-on": "click", "devices-page": true}`. It knows `island-shape`, `island-monitor`, `open-on`,
   `hover-delay`, `island-motion-ms`, `clock-date`, `clock-format`, `clock-meridiem`, `lyrics-online`, `lyrics-netease`,
   `album-covers`, `track-peek`, `chimes`, `replace-osd`, `notification-seconds`, `alert-power`, `alert-network`, `alert-bluetooth`, `alert-bluetooth-battery`,
   `event-alerts`, `event-alert-minutes`, `devices-page` and `hidden-pages`, and `reduce-motion` of its own.

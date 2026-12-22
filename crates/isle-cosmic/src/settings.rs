@@ -38,12 +38,46 @@ pub enum OpenOn {
     Click,
 }
 
+/// Which displays the island is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Monitor {
+    /// Where COSMIC's panel is: COSMIC knows no main display.
+    #[default]
+    Primary,
+    /// The one in use as it opens.
+    Active,
+    All,
+}
+
+/// The displays the island is on, by COSMIC's names for them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub enum Places {
+    All,
+    Active,
+    Name(String),
+}
+
+impl Places {
+    fn read(monitor: Monitor, folders: &[PathBuf]) -> Self {
+        match monitor {
+            Monitor::All => Self::All,
+            Monitor::Active => Self::Active,
+            Monitor::Primary => cosmic(folders, "com.system76.CosmicPanel.Panel", "output")
+                .and_then(|value| ron::from_str(&value).ok())
+                // As COSMIC comes.
+                .unwrap_or(Self::All),
+        }
+    }
+}
+
 /// `~/.config/isle/cosmic.json`: the GNOME extension's settings by the same names and defaults, those COSMIC's island
 /// has. One left out, or a file that isn't there, is its default; a key Isle doesn't know is left alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Settings {
     pub island_shape: Shape,
+    pub island_monitor: Monitor,
     pub open_on: OpenOn,
     /// How long the pointer rests on the island before it opens (ms).
     pub hover_delay: u64,
@@ -77,6 +111,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             island_shape: Shape::Notch,
+            island_monitor: Monitor::Primary,
             open_on: OpenOn::Hover,
             hover_delay: 120,
             island_motion_ms: MOTION_MS,
@@ -128,6 +163,10 @@ impl Settings {
                 Self::default()
             }
         }
+    }
+
+    pub fn places(&self) -> Places {
+        Places::read(self.island_monitor, &cosmic_folders())
     }
 
     /// Every number within what the GNOME extension's settings allow.
@@ -251,6 +290,21 @@ mod tests {
             serde_json::from_str(r#"{"island-shape": "pill", "glass-tint": 40}"#).unwrap();
         assert_eq!(settings.island_shape, Shape::Pill);
         assert_eq!(settings.hover_delay, 120);
+    }
+
+    #[test]
+    fn the_island_is_where_the_panel_is() {
+        let dir = std::env::temp_dir().join(format!("isle-cosmic-panel-{}", std::process::id()));
+        let panel = dir.join("com.system76.CosmicPanel.Panel/v1");
+        std::fs::create_dir_all(&panel).unwrap();
+        let read = |monitor| Places::read(monitor, std::slice::from_ref(&dir));
+        assert_eq!(read(Monitor::Primary), Places::All);
+        std::fs::write(panel.join("output"), r#"Name("DP-1")"#).unwrap();
+        assert_eq!(read(Monitor::Primary), Places::Name("DP-1".into()));
+        assert_eq!(read(Monitor::All), Places::All);
+        std::fs::write(panel.join("output"), "Active").unwrap();
+        assert_eq!(read(Monitor::Primary), Places::Active);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
