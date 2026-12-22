@@ -53,8 +53,6 @@ mod media;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod notifications;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod osd;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod package;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod panel;
@@ -93,7 +91,7 @@ mod voice;
 
 // The rules Isle's Linux front ends drawn in Rust share with Windows'.
 #[cfg_attr(not(windows), allow(unused_imports))]
-use isle_core::{clock, edit, motion, shape, spring, timer};
+use isle_core::{clock, edit, motion, osd, shape, spring, timer};
 
 #[cfg(windows)]
 mod win;

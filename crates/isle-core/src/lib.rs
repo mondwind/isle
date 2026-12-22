@@ -10,6 +10,7 @@ pub mod clock;
 pub mod edit;
 pub mod lrc;
 pub mod motion;
+pub mod osd;
 pub mod pomodoro;
 pub mod release;
 pub mod reminders;
