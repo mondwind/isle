@@ -484,7 +484,7 @@ impl App {
                 let mut next = self.settings.clone();
                 next.agents_announced.push(agent.id().to_owned());
                 self.adopt(next);
-                let words = agents::connected_words(agent);
+                let words = agents::connected_words(agent.id());
                 self.agents_post(
                     Alert {
                         key: "agent-connected",

@@ -16,10 +16,6 @@ mod aura;
 mod bar;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod battery;
-// Its gestures and forms beyond what the assistant's view and the alerts that ask use yet are kept with it, as
-// bot.js has them.
-#[allow(dead_code)]
-mod bot;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod calendar;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -89,7 +85,7 @@ mod voice;
 
 // The rules Isle's Linux front ends drawn in Rust share with Windows'.
 #[cfg_attr(not(windows), allow(unused_imports))]
-use isle_core::{call, clock, edit, motion, osd, shape, spring, timer};
+use isle_core::{bot, call, clock, edit, motion, osd, shape, spring, timer};
 
 #[cfg(windows)]
 mod win;

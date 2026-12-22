@@ -30,6 +30,8 @@ use crate::pages::shelf::{Flash, Tab};
 use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
 use crate::settings::{CosmicClock, Notices, OpenOn, Settings, Shape};
 
+mod agents;
+
 /// The window, always this large: the island grows in it, so nothing is laid out by COSMIC while it moves.
 pub const WIDTH: f32 = 920.0;
 pub const HEIGHT: f32 = 376.0;
@@ -230,7 +232,12 @@ struct Shown {
     until: Option<Instant>,
     /// What is left of it while it is held, or while nobody is there to see it.
     left: Duration,
+    /// When it came.
+    since: Instant,
+    /// What was answered: yes or no, in words, and when.
+    answered: Option<alerts::Answered>,
     width: f32,
+    height: f32,
     /// The bar of one that has a level.
     moving: Option<Moving>,
 }
@@ -372,6 +379,10 @@ pub struct Island {
     swiped: f32,
     /// What the open island's header takes (px).
     header: f32,
+    agents: agents::Agents,
+    /// The assistant as alerts show it, and since when it moves.
+    bot: isle_core::bot::Icon,
+    bot_since: Option<Instant>,
     calls: Vec<Call>,
     wants: Vec<Want>,
     clips: History,
@@ -461,6 +472,9 @@ impl Island {
         motion::set_motion_time(settings.island_motion_ms);
         Self {
             model: Model::default(),
+            agents: agents::Agents::default(),
+            bot: agents::bot(&settings),
+            bot_since: None,
             settings,
             cosmic,
             ui: Ui::default(),
@@ -511,15 +525,17 @@ impl Island {
     }
 
     /// The settings as they are now.
-    pub fn set(&mut self, settings: Settings, cosmic: CosmicClock) {
+    pub fn set(&mut self, settings: Settings, cosmic: CosmicClock, now: &Now) {
         if (&settings, cosmic) == (&self.settings, self.cosmic) {
             return;
         }
         motion::set_motion_time(settings.island_motion_ms);
-        self.settings = settings;
+        let before = std::mem::replace(&mut self.settings, settings);
         self.cosmic = cosmic;
+        self.bot = agents::bot(&self.settings);
         if self.model.service {
             self.greet();
+            self.switch_agents(&before, now);
         }
     }
 
@@ -620,6 +636,7 @@ impl Island {
                 if there {
                     self.greet();
                 }
+                self.agents_anew(now);
             }
             Said::Property(interface, name, json) => {
                 let before = (name == "NowPlaying").then(|| self.model.playing.clone());
@@ -636,6 +653,7 @@ impl Island {
                         self.search();
                     }
                     ("Shelf1", "Items") => self.restock(),
+                    ("Agents1", "Agents") => self.sync_agents(),
                     ("Share1", "State") => self.shared(&share, now),
                     _ => {}
                 }
@@ -681,6 +699,10 @@ impl Island {
                     self.say(alert, now);
                 }
             }
+            Said::Agent(event) => self.agent_said(event, now),
+            Said::Asking(request) => self.agent_asks(request, now),
+            Said::Withdrawn(id) => self.withdrawn(id, now),
+            Said::Hooked(ai, on, done) => self.hooked(ai, on, done, now),
             Said::Copied(copied) => {
                 let app = if self.app.is_empty() {
                     String::new()
@@ -933,6 +955,7 @@ impl Island {
     /// The other windows as they are now: a call's is among them.
     pub fn windows(&mut self, windows: Vec<Win>, now: &Now) {
         self.model.call.windows(windows, now.ms());
+        self.pass_to_window(now);
         self.dress_call();
     }
 
@@ -1033,6 +1056,7 @@ impl Island {
             .filter(|shown| shown.alert.kind == alert.kind)
         {
             self.chime |= alert.chime;
+            agents::pose_bot(&mut self.bot, &alert);
             shown.left = alert.length;
             shown.until = shown.until.map(|_| now.steady + alert.length);
             // The volume turning into the brightness is a new one.
@@ -1093,11 +1117,16 @@ impl Island {
             return;
         };
         self.chime |= alert.chime;
+        agents::pose_bot(&mut self.bot, &alert);
+        self.bot_since = None;
         let held = self.pointer.is_some() || (alert.sticky && self.idle);
         self.alert = Some(Shown {
             until: (!held).then(|| now.steady + alert.length),
             left: alert.length,
+            since: now.steady,
+            answered: None,
             width: 0.0,
+            height: alerts::HEIGHT,
             moving: alert
                 .level
                 .as_ref()
@@ -1121,7 +1150,11 @@ impl Island {
             } else {
                 self.next_alert(now);
             }
-        } else if let Some(shown) = &mut self.alert {
+        } else {
+            // Nobody sees them here: their terminals ask.
+            self.pass(now, |_, _| true);
+        }
+        if covered && let Some(shown) = &mut self.alert {
             if shown.alert.passes() {
                 self.alert_over(now);
             } else {
@@ -1160,6 +1193,9 @@ impl Island {
     fn alert_over(&mut self, now: &Now) {
         if let Some(shown) = self.alert.take() {
             self.saw(&shown.alert.kind);
+            if let Kind::Ask(id) = &shown.alert.kind {
+                self.unanswered(id);
+            }
             self.calls.extend(shown.alert.seen);
         }
         self.opens = None;
@@ -1204,8 +1240,12 @@ impl Island {
     fn open(&mut self, page: Option<Page>, held: bool, now: &Now) {
         let shown = Page::shown(&self.settings, &self.model);
         let alert = self.alert.take().map(|shown| {
-            self.calls.extend(shown.alert.seen);
-            shown.alert.page
+            self.calls.extend(shown.alert.seen.clone());
+            let page = shown.alert.page;
+            if shown.alert.waits() && shown.answered.is_none() {
+                self.waiting.push_front(shown.alert);
+            }
+            page
         });
         let picked = self
             .picked
@@ -1439,6 +1479,8 @@ impl Island {
                             self.alert_over(now);
                             self.act(Action::OpenNote(id), now);
                         }
+                        // It is answered, not opened.
+                        Some(Kind::Ask(_)) => {}
                         _ => self.open(None, false, now),
                     },
                 }
@@ -1518,6 +1560,7 @@ impl Island {
             // In a window of their own: the island gets out of its way.
             Action::Settings => {
                 self.close(now);
+                self.alert_over(now);
                 self.wants.push(Want::Settings);
             }
             Action::OpenCall => {
@@ -1578,6 +1621,12 @@ impl Island {
                 self.close(now);
             }
             Action::Dismiss(id) => self.dismiss(id),
+            Action::Answer(answer) => self.answer(answer, now),
+            Action::Window(id) => {
+                self.wants.push(Want::Show(id));
+                self.alert_over(now);
+            }
+            Action::Done => self.alert_over(now),
             Action::DismissAll => {
                 let ids: Vec<u32> = self.kept.iter().map(|kept| kept.note.id).collect();
                 ids.into_iter().for_each(|id| self.dismiss(id));
@@ -1828,6 +1877,7 @@ impl Island {
     pub fn tick(&mut self, now: &Now) {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now.steady);
         self.follow_call(now);
+        self.tick_agents(now);
         if due(self.opens) {
             self.open(None, false, now);
         }
@@ -1919,7 +1969,8 @@ impl Island {
         let mut by = |when: Instant| at = Some(at.map_or(when, |at| at.min(when)));
         let in_ms = |ms: i64| now.steady + Duration::from_millis(ms.max(1) as u64);
         let resting = self.resting.map(|(_, at)| at);
-        for when in [self.opens, self.closes, self.song, resting]
+        let agents = self.agents_due();
+        for when in [self.opens, self.closes, self.song, resting, agents]
             .into_iter()
             .flatten()
         {
@@ -2024,8 +2075,13 @@ impl Island {
         match (view, notch) {
             (View::Closed, true) => NOTCH,
             (View::Closed, false) => PILL,
-            (View::Alert, true) => NOTCH_ALERT,
-            (View::Alert, false) => PILL_ALERT,
+            (View::Alert, notch) => {
+                let mut look = if notch { NOTCH_ALERT } else { PILL_ALERT };
+                if let Some(shown) = &self.alert {
+                    look.height = shown.height;
+                }
+                look
+            }
             (View::Open, notch) => {
                 let mut look = if notch { NOTCH_OPEN } else { PILL_OPEN };
                 look.height += self.taller(self.ui.page);
@@ -2095,8 +2151,10 @@ impl Island {
             clip: None,
         };
 
-        let look = self.look(view);
+        // It may only be known as tall as it is once it is laid out.
         let width = self.width(&mut canvas, view, now);
+        let look = self.look(view);
+        self.move_bot(now);
         let moves = face.springs.step(width, look, now.steady, still);
 
         let mut views = Vec::new();
@@ -2125,6 +2183,7 @@ impl Island {
         face.mask = Some(mask);
         let frame = moves
             || face.views.end() > now.steady
+            || (view == View::Alert && self.bot_since.is_some())
             || (itself && (self.turning.is_some() || self.lyrics_slide(now)))
             || self
                 .alert
@@ -2132,6 +2191,16 @@ impl Island {
                 .and_then(|shown| shown.moving.as_ref())
                 .is_some_and(|moving| !moving.done(now.steady));
         (bounds, self.wakes(view, now, frame, true))
+    }
+
+    /// The bot's gesture goes on to now, until it is over.
+    fn move_bot(&mut self, now: &Now) {
+        if let Some(since) = self.bot_since {
+            let played = now.steady.saturating_duration_since(since);
+            if !self.bot.tick(played.as_secs_f64()) {
+                self.bot_since = None;
+            }
+        }
     }
 
     /// How wide the island is to be.
@@ -2144,7 +2213,7 @@ impl Island {
             View::Alert => match &mut self.alert {
                 Some(shown) => {
                     if shown.width == 0.0 {
-                        shown.width = alerts::width(c, &shown.alert);
+                        (shown.width, shown.height) = alerts::size(c, &shown.alert);
                     }
                     shown.width
                 }
@@ -2389,15 +2458,11 @@ impl Island {
             View::Closed => self.draw_closed(c, now),
             View::Alert => {
                 if let Some(shown) = self.alert.take() {
-                    let area = Rect::new(
-                        (WIDTH - shown.width) / 2.0,
-                        0.0,
-                        shown.width,
-                        alerts::HEIGHT,
-                    );
-                    let moving = shown.moving.as_ref();
+                    let area =
+                        Rect::new((WIDTH - shown.width) / 2.0, 0.0, shown.width, shown.height);
+                    let how = (shown.moving.as_ref(), shown.answered);
                     with_cx(self, now, |at, cx| {
-                        alerts::draw(c, cx, &shown.alert, moving, area, at)
+                        alerts::draw(c, cx, &shown.alert, how, area, at)
                     });
                     self.alert = Some(shown);
                 }
@@ -2608,6 +2673,7 @@ fn with_cx<R>(island: &mut Island, now: &Now, f: impl FnOnce(Instant, &mut Cx) -
         today: now.wall.date(),
         tz: now.wall.time_zone(),
         kept: &island.kept,
+        bot: &island.bot,
         looks: &island.looks,
         previews: &island.previews,
     };
@@ -2659,6 +2725,7 @@ fn path(outline: &Outline) -> Option<tiny_skia::Path> {
 mod tests {
     use super::*;
     use crate::notes::Note;
+    use isle_core::agents::Request;
 
     /// 22 December 2026, 18:06, a Tuesday.
     fn at(ms: u64) -> Now {
@@ -2827,6 +2894,12 @@ mod tests {
         }
         let file = std::path::Path::new(&folder).join(format!("{name}.png"));
         picture.save_png(file).unwrap();
+    }
+
+    impl OnDisplay {
+        fn draw_once(&mut self, now: &Now) {
+            self.island.draw(&mut self.face, true, scale(), now);
+        }
     }
 
     fn press(island: &mut Island, wanted: impl Fn(&Action) -> bool, now: &Now) {
@@ -3693,5 +3766,200 @@ mod tests {
         let (bounds, next) = picture(&mut island, &at(0));
         assert!(!next.frame);
         assert_eq!(bounds.w, OPEN_WIDTH + 2.0 * NOTCH_OPEN.shoulder);
+    }
+
+    fn asking(id: &str, provider: &str, project: &str) -> Request {
+        let json = format!(
+            r#"{{"id":"{id}","provider":"{provider}","project":"{project}","session":"s","tool":"Bash",
+            "input":"cargo test --workspace && git push origin main --follow-tags","always":true}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn resolved(island: &mut Island) -> Vec<Body> {
+        let calls = island.calls().into_iter();
+        calls
+            .filter(|call| call.method == "Resolve")
+            .map(|call| call.body)
+            .collect()
+    }
+
+    fn answer(id: &str, answer: &str) -> Body {
+        Body::Texts(id.into(), answer.into())
+    }
+
+    #[test]
+    fn an_agent_is_answered_on_the_island() {
+        let mut island = island(Settings::default());
+        island.hear(Said::Asking(asking("1", "claude", "isle")), &at(0));
+        assert_eq!(island.view(), View::Alert);
+        for ms in (0..450).step_by(50) {
+            island.draw_once(&at(ms));
+        }
+        // Pressed by whoever was about to press something else: not yet.
+        press(
+            &mut island,
+            |action| *action == Action::Answer("allow"),
+            &at(450),
+        );
+        assert_eq!(resolved(&mut island), []);
+        let ms = settle(&mut island, 450, "agent-asks").max(1000);
+        // The pointer on it opens nothing.
+        island.point(Some((WIDTH / 2.0, 20.0)), &at(ms));
+        island.tick(&at(ms + 5000));
+        assert_eq!(island.view(), View::Alert);
+        press(
+            &mut island,
+            |action| *action == Action::Answer("always"),
+            &at(ms + 5000),
+        );
+        assert_eq!(resolved(&mut island), [answer("1", "always")]);
+        island.draw_once(&at(ms + 5200));
+        keep(&island.face, "agent-allowed");
+        island.point(None, &at(ms + 5300));
+        island.tick(&at(ms + 6000));
+        assert_eq!(island.view(), View::Closed);
+        assert_eq!(resolved(&mut island), []);
+
+        // Denied.
+        let ms = ms + 7000;
+        island.hear(Said::Asking(asking("2", "codex", "isle")), &at(ms));
+        for later in (0..700).step_by(50) {
+            island.draw_once(&at(ms + later));
+        }
+        press(
+            &mut island,
+            |action| *action == Action::Answer("deny"),
+            &at(ms + 700),
+        );
+        assert_eq!(resolved(&mut island), [answer("2", "deny")]);
+        island.draw_once(&at(ms + 760));
+        keep(&island.face, "agent-denied");
+    }
+
+    #[test]
+    fn an_agent_asks_in_its_terminal_when_nobody_sees_the_island() {
+        let mut island = island(Settings {
+            agent_asks_codex: false,
+            ..Settings::default()
+        });
+        island.hear(Said::Asking(asking("1", "codex", "isle")), &at(0));
+        assert_eq!(resolved(&mut island), [answer("1", "")]);
+        island.quiet = || true;
+        island.hear(Said::Asking(asking("2", "claude", "isle")), &at(0));
+        assert_eq!(resolved(&mut island), [answer("2", "")]);
+        island.quiet = || false;
+        // Something covers the island while two wait.
+        island.hear(Said::Asking(asking("3", "claude", "isle")), &at(0));
+        island.hear(Said::Asking(asking("4", "claude", "harbour")), &at(0));
+        island.cover(true, &at(50));
+        let mut both = resolved(&mut island);
+        both.sort_by_key(|body| format!("{body:?}"));
+        assert_eq!(both, [answer("3", ""), answer("4", "")]);
+        island.cover(false, &at(60));
+        assert_eq!(island.view(), View::Closed);
+        // Answered in the terminal: nothing more to say.
+        island.hear(Said::Asking(asking("5", "claude", "isle")), &at(70));
+        island.hear(Said::Withdrawn("5".into()), &at(80));
+        assert_eq!(
+            (island.view(), resolved(&mut island)),
+            (View::Closed, vec![])
+        );
+    }
+
+    #[test]
+    fn an_ask_comes_back_once_the_island_was_looked_at() {
+        let mut island = island(Settings::default());
+        island.hear(Said::Asking(asking("1", "claude", "isle")), &at(0));
+        island.hear(Said::Toggle("timer".into()), &at(100));
+        assert_eq!(island.view(), View::Open);
+        assert_eq!(resolved(&mut island), []);
+        island.hear(Said::Toggle("timer".into()), &at(2000));
+        assert_eq!(island.view(), View::Alert);
+    }
+
+    fn agent_event(kind: &str) -> isle_core::agents::Event {
+        let json = format!(
+            r#"{{"provider":"claude","kind":"{kind}","project":"isle","session":"s","message":"All 214 tests pass now. The parser was one off."}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn a_permission_said_twice_is_shown_once() {
+        let mut island = island(Settings::default());
+        island.hear(Said::Agent(agent_event("permission")), &at(0));
+        assert_eq!(island.view(), View::Closed);
+        island.hear(Said::Asking(asking("1", "claude", "isle")), &at(400));
+        island.hear(Said::Withdrawn("1".into()), &at(600));
+        island.tick(&at(2000));
+        assert_eq!(island.view(), View::Closed);
+        // Long after, one that the island can't ask.
+        island.hear(Said::Agent(agent_event("permission")), &at(90_000));
+        island.tick(&at(91_600));
+        assert_eq!(island.view(), View::Alert);
+        settle(&mut island, 91_600, "agent-permission");
+    }
+
+    #[test]
+    fn an_agent_says_that_it_is_done() {
+        let mut island = island(Settings::default());
+        island.hear(Said::Agent(agent_event("done")), &at(0));
+        settle(&mut island, 0, "agent-done");
+        press(&mut island, |action| *action == Action::Done, &at(3000));
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn agents_are_hooked_as_their_switches_say() {
+        let hooks = |island: &mut Island| -> Vec<Body> {
+            let calls = island.calls().into_iter();
+            calls
+                .filter(|call| call.method == "SetHooked")
+                .map(|call| call.body)
+                .collect()
+        };
+        let flag = |ai: &str, on| Body::TextFlag(ai.into(), on);
+        let there = |hooked: bool, edited: i64| {
+            format!(
+                r#"{{"claude":{{"found":true,"hooked":{hooked},"edited_ms":{edited}}},"codex":{{"found":false,"hooked":false,"edited_ms":0}}}}"#
+            )
+        };
+        let mut island = island(Settings::default());
+        told(&mut island, "Agents1", "Agents", there(false, 1), &at(0));
+        assert_eq!(hooks(&mut island), [flag("claude", true)]);
+        island.hear(
+            Said::Hooked(
+                "claude".into(),
+                true,
+                Err("its settings are not JSON".into()),
+            ),
+            &at(10),
+        );
+        settle(&mut island, 10, "agent-refused");
+        // The same file isn't tried again; mended, it is.
+        told(&mut island, "Agents1", "Agents", there(false, 1), &at(20));
+        assert_eq!(hooks(&mut island), []);
+        told(&mut island, "Agents1", "Agents", there(false, 2), &at(30));
+        assert_eq!(hooks(&mut island), [flag("claude", true)]);
+        told(&mut island, "Agents1", "Agents", there(true, 3), &at(40));
+        island.hear(Said::Hooked("claude".into(), true, Ok(())), &at(40));
+        settle(&mut island, 40, "agent-connected");
+        // Taken out by hand it stays out; switched off, it goes.
+        told(
+            &mut island,
+            "Agents1",
+            "Agents",
+            there(false, 4),
+            &at(20_000),
+        );
+        assert_eq!(hooks(&mut island), []);
+        let off = Settings {
+            agent_alerts_claude: false,
+            ..Settings::default()
+        };
+        let cosmic = island.cosmic;
+        island.set(off, cosmic, &at(21_000));
+        assert_eq!(hooks(&mut island), [flag("claude", false)]);
     }
 }

@@ -6,6 +6,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use isle_core::agents::{self, Request, words};
+use isle_core::bot;
 use isle_core::osd::{self, Fill, Glyph, Reading};
 use isle_core::pomodoro::{Phase, PomodoroView, Transition};
 use isle_core::timer;
@@ -14,10 +16,10 @@ use jiff::tz::TimeZone;
 use tiny_skia::Pixmap;
 
 use crate::bus::{Body, Call};
-use crate::canvas::{BLUE, GREEN, RED, Rect, Rgb, WHITE, figures, style};
+use crate::canvas::{BLUE, GREEN, ORANGE, RED, Rect, Rgb, WHITE, figures, style};
 use crate::model::{Event, NowPlaying, Phone, Reminder, SystemEvent};
 use crate::notes::{Note, Rank};
-use crate::pages::{Action, Cx, Draw, Page, music, pill};
+use crate::pages::{Action, Cx, Draw, Page, music, pill, usage};
 use crate::settings::Settings;
 
 const SHORT: Duration = Duration::from_millis(2600);
@@ -29,6 +31,9 @@ const STICKY: Duration = Duration::from_secs(20);
 const PASSING: Duration = Duration::from_millis(2500);
 /// More notifications than this waiting come as one.
 pub const NOTES_WAITING: usize = 3;
+
+/// The answer given: a yes, its words, and when.
+pub type Answered = (bool, &'static str, Instant);
 
 pub const HEIGHT: f32 = 50.0;
 const BADGE: f32 = 30.0;
@@ -56,6 +61,10 @@ pub enum Kind {
     Received(usize),
     Sharing,
     Saved,
+    /// An AI agent asks a permission; waits or is done, by its session; or its hook was put in, or could not be.
+    Ask(String),
+    Agent(String),
+    Hook(String),
     /// An AI plan's limit: whose and which.
     Limit(String, String),
 }
@@ -81,6 +90,10 @@ pub struct Alert {
     pub subtitle: String,
     pub value: Option<String>,
     pub level: Option<Reading>,
+    /// The assistant leads instead of the badge: it asks (true), or something is done.
+    pub bot: Option<bool>,
+    /// The command asked about.
+    pub code: String,
     /// The last is the main one.
     pub buttons: Vec<(&'static str, Action)>,
     pub length: Duration,
@@ -111,6 +124,8 @@ impl Alert {
             subtitle: subtitle.into(),
             value: None,
             level: None,
+            bot: None,
+            code: String::new(),
             buttons: Vec::new(),
             length: SHORT,
             sticky: false,
@@ -145,6 +160,11 @@ impl Alert {
                     | Sharing
                     | Saved
             )
+    }
+
+    /// Whether it is to be answered: it comes back until it was.
+    pub fn waits(&self) -> bool {
+        matches!(self.kind, Kind::Ask(_))
     }
 
     /// Whether the pointer resting on it holds it to be read, instead of opening the island over it.
@@ -214,6 +234,69 @@ pub fn of_limit(plan: String, limit: &str, percent: f64, when: &str, settings: &
     alert.value = Some(format!("{:.0}%", percent.round()));
     alert.length = STICKY;
     alert.page = Page::Usage;
+    alert
+}
+
+/// An AI agent asks to run something.
+pub fn of_ask(request: &Request) -> Alert {
+    let (said, code) = words::asks_words(request);
+    let kind = Kind::Ask(request.id.clone());
+    let mut alert = Alert::new(kind, Badge::Cover, said.title, said.subtitle);
+    alert.bot = Some(true);
+    alert.code = code;
+    // Allow is the one to press; Always, where the AI keeps a rule for next time, is only offered.
+    alert.buttons = vec![("Deny", Action::Answer("deny"))];
+    if request.always {
+        alert.buttons.push(("Always", Action::Answer("always")));
+    }
+    alert.buttons.push(("Allow", Action::Answer("allow")));
+    alert.length = agents::ANSWER_WITHIN;
+    alert.sticky = true;
+    alert.instant = true;
+    alert
+}
+
+/// An AI agent waits, or is done; `window`: the one it runs in.
+pub fn of_agent(event: &agents::Event, window: Option<isize>) -> Alert {
+    let kind = Kind::Agent(words::event_key(event));
+    if event.kind == "done" {
+        let said = words::done_words(event);
+        let mut alert = Alert::new(kind, Badge::Cover, said.title, said.subtitle);
+        alert.bot = Some(false);
+        let show = window.map(|window| ("Open terminal", Action::Window(window)));
+        alert.buttons = show.into_iter().chain([("OK", Action::Done)]).collect();
+        alert.length = LONG;
+        return alert;
+    }
+    let said = words::event_words(event);
+    let badge = Badge::Icon(
+        usage::logo(&event.provider),
+        Some(usage::ink(&event.provider)),
+    );
+    let mut alert = Alert::new(kind, badge, said.title, said.subtitle);
+    let show = window.map(|window| ("Show", Action::Window(window)));
+    alert.buttons = show.into_iter().collect();
+    alert.length = LONG + NOTICE;
+    alert.sticky = true;
+    alert
+}
+
+/// Isle hears from `ai` from now on.
+pub fn of_agent_connected(ai: &str) -> Alert {
+    let said = words::connected_words(ai);
+    let kind = Kind::Hook(ai.to_owned());
+    let mut alert = Alert::new(kind, Badge::Cover, said.title, said.subtitle);
+    alert.bot = Some(false);
+    alert.buttons = vec![("Settings", Action::Settings), ("OK", Action::Done)];
+    alert.length = LONG;
+    alert
+}
+
+pub fn of_agent_refused(ai: &str, why: String) -> Alert {
+    let badge = Badge::Icon(usage::logo(ai), Some(RED));
+    let kind = Kind::Hook(ai.to_owned());
+    let mut alert = Alert::new(kind, badge, words::refused_title(ai), why);
+    alert.length = LONG;
     alert
 }
 
@@ -530,8 +613,12 @@ const BAR: f32 = osd::LEVEL_WIDTH as f32;
 /// Room for "100%", so the bar stands still as the figure grows.
 const PERCENT_ROOM: f32 = 34.0;
 
-/// How wide it is, all its words shown where there is room.
-pub fn width(c: &mut Draw, alert: &Alert) -> f32 {
+/// How wide and how tall it is, all its words shown where there is room.
+pub fn size(c: &mut Draw, alert: &Alert) -> (f32, f32) {
+    if alert.bot.is_some() {
+        let told = told(c, alert);
+        return (told.width, told.height);
+    }
     let words = c
         .measure(&alert.title, TITLE)
         .max(c.measure(&alert.subtitle, LINE));
@@ -553,7 +640,7 @@ pub fn width(c: &mut Draw, alert: &Alert) -> f32 {
         Kind::Note(_) | Kind::Notes(_) => 290.0,
         _ => 220.0,
     };
-    width.clamp(least, MOST)
+    (width.clamp(least, MOST), HEIGHT)
 }
 
 /// `moving`: how its level stands now, for one that has a level.
@@ -561,10 +648,13 @@ pub fn draw(
     c: &mut Draw,
     cx: &Cx,
     alert: &Alert,
-    moving: Option<&Moving>,
+    (moving, answered): (Option<&Moving>, Option<Answered>),
     area: Rect,
     now: Instant,
 ) {
+    if let Some(asks) = alert.bot {
+        return tell(c, cx, alert, asks, answered, area, now);
+    }
     let badge = Rect::new(area.x + PAD, area.cy() - BADGE / 2.0, BADGE, BADGE);
     match &alert.badge {
         Badge::Cover => music::cover(c, cx, badge, 7.0),
@@ -646,6 +736,133 @@ pub fn draw(
         WHITE,
         0.55,
     );
+}
+
+/// What the assistant says: its words, the command and the buttons under each other.
+struct Told {
+    width: f32,
+    height: f32,
+    /// The room for the words.
+    room: f32,
+    title: f32,
+    code: f32,
+}
+
+const TOLD_MOST: f32 = 440.0;
+const TOLD_PAD: f32 = 16.0;
+const BOT: f32 = 46.0;
+const CODE: crate::canvas::Style = crate::canvas::code(12.0);
+const CODE_PAD: (f32, f32) = (9.0, 5.0);
+/// A command never takes more lines: isled sends at most 300 characters.
+const CODE_LINES: usize = 8;
+const BUTTON: f32 = 28.0;
+
+fn told(c: &mut Draw, alert: &Alert) -> Told {
+    let around = 2.0 * TOLD_PAD + BOT + 12.0;
+    let buttons: f32 = (alert.buttons.iter())
+        .map(|(words, _)| c.measure(words, style(12.0, 600)) + 26.0 + 8.0)
+        .sum();
+    let natural = c
+        .measure(&alert.title, TITLE)
+        .max(c.measure(&alert.subtitle, LINE))
+        .max(c.measure(&alert.code, CODE) + 2.0 * CODE_PAD.0)
+        .max(buttons - 8.0);
+    let width = (natural.ceil() + around + 1.0).clamp(280.0, TOLD_MOST);
+    let room = width - around;
+    let title = c.height(&alert.title, TITLE, room, 2);
+    let mut height = title;
+    if !alert.subtitle.is_empty() {
+        height += c.height(&alert.subtitle, LINE, room, 1) + 1.0;
+    }
+    let mut code = 0.0;
+    if !alert.code.is_empty() {
+        code = c.height(&alert.code, CODE, room - 2.0 * CODE_PAD.0, CODE_LINES) + 2.0 * CODE_PAD.1;
+        height += 6.0 + code;
+    }
+    if !alert.buttons.is_empty() {
+        height += 10.0 + BUTTON;
+    }
+    Told {
+        width,
+        height: (height.max(BOT) + 2.0 * TOLD_PAD - 4.0).round(),
+        room,
+        title,
+        code,
+    }
+}
+
+/// Denied, the words shake as a wrong password does: where to (px), and for how long (ms).
+const SHAKE: [(f32, f32); 4] = [(-3.0, 60.0), (3.0, 80.0), (-2.0, 70.0), (0.0, 60.0)];
+
+fn shaken(since: Duration) -> f32 {
+    let (mut ms, mut from) = (since.as_secs_f32() * 1000.0, 0.0);
+    for (to, length) in SHAKE {
+        if ms < length {
+            let share = (1.0 - (ms / length * std::f32::consts::PI).cos()) / 2.0;
+            return from + (to - from) * share;
+        }
+        ms -= length;
+        from = to;
+    }
+    0.0
+}
+
+fn tell(
+    c: &mut Draw,
+    cx: &Cx,
+    alert: &Alert,
+    asks: bool,
+    answered: Option<Answered>,
+    area: Rect,
+    now: Instant,
+) {
+    let told = told(c, alert);
+    let (rgb, glyph) = match (answered, asks) {
+        (Some((false, ..)), _) => (RED, bot::Glyph::Cross),
+        (None, true) => (ORANGE, bot::Glyph::Bang),
+        _ => (GREEN, bot::Glyph::Check),
+    };
+    let badge = bot::Badge {
+        color: rgb.map(f64::from),
+        glyph,
+    };
+    let top = area.y + TOLD_PAD - 2.0;
+    let face = Rect::new(area.x + TOLD_PAD, top, BOT, BOT);
+    crate::bots::icon(c, cx.bot, face, false, Some(badge));
+    let mut x = face.right() + 12.0;
+    if let Some((false, _, at)) = answered {
+        x += shaken(now.saturating_duration_since(at));
+    }
+    let mut y = top;
+    c.paragraph(&alert.title, TITLE, x, y, told.room, 2, WHITE, 1.0);
+    y += told.title;
+    if !alert.subtitle.is_empty() {
+        y += 1.0 + c.paragraph(&alert.subtitle, LINE, x, y, told.room, 1, WHITE, 0.55);
+    }
+    if !alert.code.is_empty() {
+        y += 6.0;
+        let room = told.room - 2.0 * CODE_PAD.0;
+        let wide = c.measure(&alert.code, CODE).min(room) + 2.0 * CODE_PAD.0;
+        c.fill(Rect::new(x, y, wide, told.code), 8.0, WHITE, 0.08);
+        let (left, first) = (x + CODE_PAD.0, y + CODE_PAD.1);
+        c.paragraph(&alert.code, CODE, left, first, room, CODE_LINES, WHITE, 0.9);
+        y += told.code;
+    }
+    let cy = y + 10.0 + BUTTON / 2.0;
+    if let Some((yes, words, _)) = answered {
+        let (icon, ink) = if yes {
+            ("check-symbolic", GREEN)
+        } else {
+            ("close-symbolic", RED)
+        };
+        c.icon(icon, x + 6.0, cy, 12.0, ink, 1.0);
+        c.text(words, style(12.0, 600), x + 18.0, cy, ink, 1.0);
+        return;
+    }
+    for (i, (words, action)) in alert.buttons.iter().enumerate() {
+        let main = i + 1 == alert.buttons.len();
+        x += pill(c, words, x, cy, main, action.clone()) + 8.0;
+    }
 }
 
 /// The speaker, slashed while muted, and a wave a third of the volume.

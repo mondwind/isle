@@ -54,6 +54,11 @@ impl Calls {
         self.tracker.active
     }
 
+    /// Every window, the one used last first.
+    pub fn all(&self) -> &[Win] {
+        &self.windows
+    }
+
     pub fn muted(&self) -> bool {
         self.mics.muted
     }

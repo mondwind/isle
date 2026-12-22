@@ -863,6 +863,22 @@ impl Prefs {
                 ],
             },
             Group {
+                title: "AI agents",
+                note: "Answer your coding agents from the island when they ask, and know when they are done. Off, Isle takes itself out of that agent\u{2019}s settings again.",
+                rows: vec![
+                    self.switch("agent-alerts-claude", "Claude Code", "")
+                        .with("claude"),
+                    self.switch("agent-alerts-codex", "Codex", "")
+                        .with("openai"),
+                    self.switch(
+                        "agent-asks-codex",
+                        "Codex permission cards",
+                        "Off, Codex asks or approves by itself",
+                    )
+                    .when(self.settings.agent_alerts_codex),
+                ],
+            },
+            Group {
                 title: "Warnings",
                 note: "",
                 rows: vec![

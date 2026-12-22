@@ -142,6 +142,15 @@ pub struct Settings {
     /// From these shares (%) a limit warns, and is nearly used up.
     pub usage_warn: u32,
     pub usage_critical: u32,
+    /// Claude Code and Codex on the island: what they wait for, and when they are done.
+    pub agent_alerts_claude: bool,
+    pub agent_alerts_codex: bool,
+    /// Codex's permissions are asked on the island; else Codex asks, or approves, by itself.
+    pub agent_asks_codex: bool,
+    /// How the assistant looks: one of Isle's shapes, its colour and the light it gives.
+    pub bot_shape: String,
+    pub bot_color: String,
+    pub bot_glow: String,
     pub hidden_pages: Vec<String>,
     /// The tabs' order; empty for Isle's own.
     pub page_order: Vec<String>,
@@ -208,6 +217,12 @@ impl Default for Settings {
             usage_qwen: true,
             usage_warn: 80,
             usage_critical: 95,
+            agent_alerts_claude: true,
+            agent_alerts_codex: true,
+            agent_asks_codex: true,
+            bot_shape: "circle".into(),
+            bot_color: "cloud".into(),
+            bot_glow: "match".into(),
             hidden_pages: Vec::new(),
             page_order: Vec::new(),
             clipboard_history: true,

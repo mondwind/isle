@@ -504,7 +504,8 @@ impl Window {
         self.settings = Settings::path()
             .map(|path| Settings::load(&path))
             .unwrap_or_default();
-        self.island.set(self.settings.clone(), CosmicClock::load());
+        self.island
+            .set(self.settings.clone(), CosmicClock::load(), &Now::read());
         let places = self.settings.places();
         if places != self.places {
             self.places = places;

@@ -3,6 +3,8 @@
 
 //! What isled says, as `docs/dbus-api.md` describes it. Nothing here is worked out by the island: it only reads.
 
+use std::collections::HashMap;
+
 use crate::calls::Calls;
 use isle_core::lrc::LyricLine;
 use isle_core::pomodoro::{PomodoroConfig, PomodoroView};
@@ -278,6 +280,16 @@ pub struct Code {
     pub qr: Vec<String>,
 }
 
+/// An AI coding agent, as isled finds it here.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    pub found: bool,
+    pub hooked: bool,
+    /// When its config last changed (ms since 1970).
+    pub edited_ms: i64,
+}
+
 /// All of it.
 #[derive(Debug, Default)]
 pub struct Model {
@@ -294,6 +306,8 @@ pub struct Model {
     pub reminders: Vec<Reminder>,
     pub system: System,
     pub usage: Usage,
+    /// The AIs that take Isle's hook.
+    pub agents: HashMap<String, Agent>,
     pub apps: AppTimes,
     pub clips: Vec<Clip>,
     pub shelf: Vec<Parked>,
@@ -313,6 +327,7 @@ impl Model {
             ("Todo1", "Items") => read(json, &mut self.todo),
             ("Calendar1", "Events") => read(json, &mut self.events),
             ("Reminders1", "Items") => read(json, &mut self.reminders),
+            ("Agents1", "Agents") => read(json, &mut self.agents),
             ("System1", "State") => read(json, &mut self.system),
             ("Clipboard1", "Items") => read(json, &mut self.clips),
             ("Shelf1", "Items") => read(json, &mut self.shelf),

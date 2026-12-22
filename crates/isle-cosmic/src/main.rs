@@ -6,6 +6,7 @@
 
 mod alerts;
 mod apps;
+mod bots;
 mod bus;
 mod calls;
 mod canvas;

@@ -106,6 +106,8 @@ pub struct Style {
     pub size: f32,
     pub weight: u16,
     pub tabular: bool,
+    /// Set as code is.
+    pub mono: bool,
 }
 
 /// `size` px at `weight`.
@@ -114,6 +116,7 @@ pub const fn style(size: f32, weight: u16) -> Style {
         size,
         weight,
         tabular: false,
+        mono: false,
     }
 }
 
@@ -123,6 +126,16 @@ pub const fn figures(size: f32, weight: u16) -> Style {
         size,
         weight,
         tabular: true,
+        mono: false,
+    }
+}
+
+pub const fn code(size: f32) -> Style {
+    Style {
+        size,
+        weight: 400,
+        tabular: false,
+        mono: true,
     }
 }
 
@@ -133,6 +146,7 @@ struct WordsKey {
     size: u32,
     weight: u16,
     tabular: bool,
+    mono: bool,
     width: Option<u32>,
     lines: usize,
 }
@@ -210,6 +224,7 @@ impl Art {
             size: size.to_bits(),
             weight: style.weight,
             tabular: style.tabular,
+            mono: style.mono,
             width: width.map(f32::to_bits),
             lines,
         };
@@ -233,7 +248,11 @@ impl Art {
         }
         buffer.set_size(width, None);
         let mut attrs = Attrs::new()
-            .family(Family::Name(FAMILY))
+            .family(if style.mono {
+                Family::Monospace
+            } else {
+                Family::Name(FAMILY)
+            })
             .weight(Weight(style.weight));
         if style.tabular {
             let mut features = FontFeatures::new();

@@ -215,6 +215,12 @@ pub enum Action {
     /// The app a notification is from comes to the front.
     OpenNote(u32),
     Dismiss(u32),
+    /// The answer to what an AI agent asks: allow, always or deny.
+    Answer(&'static str),
+    /// This window comes to the front.
+    Window(isize),
+    /// The alert goes.
+    Done,
     DismissAll,
     /// Do Not Disturb, on or off.
     Quiet(bool),
@@ -353,6 +359,8 @@ pub struct Cx<'a> {
     pub tz: &'a TimeZone,
     /// The notifications, the newest last.
     pub kept: &'a [Kept],
+    /// The assistant, still, for alerts.
+    pub bot: &'a isle_core::bot::Icon,
     /// The timed apps' icons and colours.
     pub looks: &'a HashMap<String, Looks>,
     /// What the shelf's files look like, by address; none while it is being found out.

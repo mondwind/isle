@@ -4,6 +4,7 @@
 pub mod agents;
 pub mod app_usage;
 pub mod battery;
+pub mod bot;
 pub mod calendar;
 pub mod call;
 pub mod clipboard;

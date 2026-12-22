@@ -3,6 +3,7 @@
 
 pub mod hooks;
 pub mod payload;
+pub mod words;
 
 use std::collections::HashMap;
 use std::path::Path;

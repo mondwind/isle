@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
+use isle_core::agents;
 use log::{debug, warn};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use tiny_skia::Pixmap;
@@ -24,7 +25,7 @@ use crate::mics::Mics;
 const DAEMON: &str = "io.github.zickrian.isle.Daemon";
 const DAEMON_PATH: &str = "/io/github/zickrian/isle/Daemon";
 /// The interfaces the island shows, before `io.github.zickrian.isle.`.
-const INTERFACES: [&str; 10] = [
+const INTERFACES: [&str; 11] = [
     "Media1",
     "Pomodoro1",
     "Todo1",
@@ -35,6 +36,7 @@ const INTERFACES: [&str; 10] = [
     "Clipboard1",
     "Shelf1",
     "Share1",
+    "Agents1",
 ];
 const PREFIX: &str = "io.github.zickrian.isle.";
 
@@ -60,6 +62,12 @@ pub enum Said {
     NoteGone(u32),
     /// A limit of an AI plan is nearly used up: whose, which, its share (%) and when it resets (ms since 1970).
     Limit(String, String, f64, i64),
+    /// An AI agent waits or is done; asks a permission; or needs no answer any more.
+    Agent(agents::Event),
+    Asking(agents::Request),
+    Withdrawn(String),
+    /// An AI's hook is in (true) or out, or why not.
+    Hooked(String, bool, Result<(), String>),
     /// Something was copied.
     Copied(Copied),
     /// isled keeps the last text copied as this.
@@ -389,6 +397,18 @@ fn hear(signal: &Message, said: &Sender<Said>) -> anyhow::Result<()> {
         ("Share1", "Received") => {
             said.send(Said::Received(signal.body().deserialize()?)).ok();
         }
+        ("Agents1", "Event") => {
+            let json: String = signal.body().deserialize()?;
+            said.send(Said::Agent(serde_json::from_str(&json)?)).ok();
+        }
+        ("Agents1", "Asking") => {
+            let json: String = signal.body().deserialize()?;
+            said.send(Said::Asking(serde_json::from_str(&json)?)).ok();
+        }
+        ("Agents1", "Withdrawn") => {
+            said.send(Said::Withdrawn(signal.body().deserialize()?))
+                .ok();
+        }
         ("System1", "Event") => {
             said.send(Said::System(signal.body().deserialize()?)).ok();
         }
@@ -432,7 +452,17 @@ async fn send(bus: &Connection, said: &Sender<Said>, call: &Call) -> zbus::Resul
         Body::Files(uris) => call!(&(uris,)),
         Body::Times(times) => call!(&(times,)),
         Body::Note(_) => return Ok(()),
-    }?;
+    };
+    if let ("SetHooked", Body::TextFlag(ai, on)) = (call.method, &call.body) {
+        let done = match &answer {
+            Ok(_) => Ok(()),
+            Err(zbus::Error::MethodError(_, Some(why), _)) => Err(why.clone()),
+            Err(err) => Err(err.to_string()),
+        };
+        said.send(Said::Hooked(ai.clone(), *on, done)).ok();
+        return Ok(());
+    }
+    let answer = answer?;
     let answer = answer.body();
     let answer = match (call.interface, call.method, &call.body) {
         ("AppUsage1", "GetStats", _) | ("Share1", "Code", _) => Said::Property(
