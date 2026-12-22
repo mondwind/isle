@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 zickrian
-# Builds Isle for the COSMIC desktop and installs it for the user, no root: isled, the island and their service files.
-# Usage: scripts/install-cosmic.sh [--uninstall]
+# Builds Isle for the COSMIC desktop (or takes a package's ready-built programs from bin/), installs it for the user,
+# no root, and sets it up: isle-cosmic --setup. scripts/uninstall-cosmic.sh takes all of it away again.
+# Usage: scripts/install-cosmic.sh
 # To package it for a whole system: DESTDIR=<folder> scripts/install-cosmic.sh --system puts the same under
 # $DESTDIR/usr and turns nothing on.
 set -euo pipefail
@@ -25,19 +26,7 @@ case "${1:-}" in
         UNITS="$DESTDIR/usr/lib/systemd/user"
         DOCS="$DESTDIR/usr/share/doc/isle"
         ;;
-    --uninstall)
-        systemctl --user disable --now isle-cosmic.service 2>/dev/null || true
-        rm -f "$BINDIR/isle-cosmic" "$UNITS/isle-cosmic.service"
-        # isled is the GNOME extension's too: it goes only where that isn't installed.
-        if [ ! -d "${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/isle@zickrian.github.io" ]; then
-            systemctl --user disable --now isled.service 2>/dev/null || true
-            rm -f "$BINDIR/isled" "$UNITS/isled.service" "$DBUS/io.github.zickrian.isle.Daemon.service"
-        fi
-        systemctl --user daemon-reload 2>/dev/null || true
-        echo "Isle is gone from COSMIC. Your reminders and events are still in ~/.local/share/isle."
-        exit 0
-        ;;
-    *) echo "Usage: $0 [--uninstall | --system]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--system]" >&2; exit 2 ;;
 esac
 
 if [ "$SYSTEM" = 0 ] && [ "$(id -u)" -eq 0 ]; then
@@ -45,9 +34,13 @@ if [ "$SYSTEM" = 0 ] && [ "$(id -u)" -eq 0 ]; then
     exit 1
 fi
 
-step "Building (needs Rust 1.89 or newer, and libxkbcommon's development files)"
-cargo build --release --locked -p isle-daemon -p isle-cosmic
-BUILT="${CARGO_TARGET_DIR:-target}/release"
+if [ -f bin/isle-cosmic ]; then
+    BUILT=bin
+else
+    step "Building (needs Rust 1.89 or newer, and libxkbcommon's development files)"
+    cargo build --release --locked -p isle-daemon -p isle-cosmic
+    BUILT="${CARGO_TARGET_DIR:-target}/release"
+fi
 
 step "Installing"
 WORK="$(mktemp -d)"
@@ -74,19 +67,12 @@ service isle-cosmic.service "$UNITS"
 install -Dm644 -t "$DOCS" README.md CHANGELOG.md
 [ "$SYSTEM" = 0 ] || exit 0
 
+install -Dm755 scripts/uninstall-cosmic.sh "$BINDIR/isle-cosmic-uninstall"
+
+step "Setting it up"
+# Running already: the new one takes over.
 if systemctl --user daemon-reload 2>/dev/null; then
-    systemctl --user enable isled.service isle-cosmic.service
-    # Running already: the new ones take over.
-    systemctl --user try-restart isled.service
-    if systemctl --user --quiet is-active cosmic-session.target; then
-        systemctl --user restart isle-cosmic.service
-        echo "Isle is at the top of your screen."
-    else
-        echo "Isle comes with your next COSMIC session."
-    fi
-else
-    echo "Isle is installed; it starts with your next COSMIC session once 'systemctl --user enable isled isle-cosmic' has run."
+    systemctl --user try-restart isled.service || true
 fi
-echo "COSMIC's own clock sits where the island hangs: take it out in Settings → Desktop → Panel → Configure panel applets."
-echo "To have the island show notifications instead of COSMIC, run: isle-cosmic --notifications isle"
-echo "For a shortcut, add one in Settings → Input Devices → Keyboard → Custom that runs: isle-cosmic --open"
+"$BINDIR/isle-cosmic" --setup
+echo "To remove Isle altogether: $BINDIR/isle-cosmic-uninstall"

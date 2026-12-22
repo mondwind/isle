@@ -194,14 +194,18 @@ impl Settings {
 }
 
 /// Where COSMIC's settings are: the user's, then the system's own.
-fn cosmic_folders() -> Vec<PathBuf> {
+pub fn cosmic_folders() -> Vec<PathBuf> {
     let user = dirs::config_dir().map(|dir| dir.join("cosmic"));
-    let system = PathBuf::from("/usr/share/cosmic");
-    user.into_iter().chain([system]).collect()
+    let system = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let system = std::env::split_paths(&system).map(|dir| dir.join("cosmic"));
+    user.into_iter().chain(system).collect()
 }
 
 /// COSMIC keeps each setting in a file of its own, its value as RON writes it.
-fn cosmic(folders: &[PathBuf], of: &str, name: &str) -> Option<String> {
+pub fn cosmic(folders: &[PathBuf], of: &str, name: &str) -> Option<String> {
     let file = |folder: &PathBuf| folder.join(of).join("v1").join(name);
     folders
         .iter()
@@ -214,7 +218,7 @@ pub fn icon_theme() -> Option<String> {
     ron::from_str(&value).ok()
 }
 
-const NOTIFICATIONS: &str = "com.system76.CosmicNotifications";
+pub const NOTIFICATIONS: &str = "com.system76.CosmicNotifications";
 
 /// Who shows the apps' notifications, by COSMIC's own settings for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

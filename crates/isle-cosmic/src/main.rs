@@ -16,18 +16,23 @@ mod overlap;
 mod pages;
 mod pictures;
 mod settings;
+mod setup;
 mod window;
 
 const HELP: &str = "\
 Isle's island on the COSMIC desktop.
 
-Usage: isle-cosmic [--open [PAGE] | --notifications isle|cosmic | --version | --help]
+Usage: isle-cosmic [--open [PAGE] | --setup | --undo | --notifications isle|cosmic | --version | --help]
 
 Without an option it shows the island, until the session ends.
 
   --open [PAGE]  opens the island that runs, with the keyboard in it, or closes
                  it when it is open there: home, music, timer, reminders,
                  calendar or devices. For a shortcut in COSMIC Settings.
+  --setup        sets it up for you: makes room for it in COSMIC's panel, shows
+                 notifications in it, opens it with Super+N, and starts it with
+                 your session
+  --undo         turns it off and puts COSMIC's settings back as they were
   --notifications isle|cosmic
                  who shows the apps' notifications as they come: the island, or
                  COSMIC as before. COSMIC lists them in its panel either way.
@@ -43,6 +48,8 @@ fn main() -> anyhow::Result<()> {
         [] => window::run(),
         ["--open"] => bus::toggle(""),
         ["--open", page] => bus::toggle(page),
+        ["--setup"] => setup::setup(),
+        ["--undo"] => setup::undo(),
         ["--notifications", "isle"] => settings::Notices::choose(true),
         ["--notifications", "cosmic"] => settings::Notices::choose(false),
         ["--version"] => {

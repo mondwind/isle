@@ -331,8 +331,17 @@ allows less, Isle does the nearest honest thing and says so in Settings:
 ## COSMIC
 
 The island on COSMIC is a program of its own, `isle-cosmic`, started with COSMIC's session (`data/isle-cosmic.service`);
-nothing of COSMIC's is changed. `scripts/install-cosmic.sh` builds and installs it with `isled`, and
-`DESTDIR=… scripts/install-cosmic.sh --system` stages both for a package or an image.
+nothing of COSMIC's own files is changed. `get-cosmic.sh` installs it ready built, from the package
+`scripts/package-cosmic.sh` makes; `scripts/install-cosmic.sh` builds and installs it with `isled`.
+`DESTDIR=… scripts/install-cosmic.sh --system` stages both for a package or an image, where Isle stays off until a user
+runs `isle-cosmic --setup`.
+
+- **Setting it up** is one command, `isle-cosmic --setup`, which the installer runs, and it needs no root: in the user's
+  own COSMIC settings the clock leaves the middle of the panel (only there, and only where the panel is at the top),
+  `max_notifications` becomes 0, and Super+N opens the island unless it is taken; then the services are turned on. What
+  the settings were is kept in `~/.local/share/isle/cosmic-setup.json`, and `isle-cosmic --undo` puts them back: exactly,
+  or, where the user changed one since, taking only Isle's part out. Run again it changes no setting, so an update
+  doesn't undo what the user made of them. COSMIC follows its settings' files, so both show at once.
 
 - **What it has.** The closed island (clock, cover and bars, timer), Home, Music with lyrics, Timer, Reminders, Calendar
   (Isle's own events) and Devices; alerts for the volume, the brightness, notifications, power, a low battery, a lost
@@ -353,8 +362,7 @@ nothing of COSMIC's is changed. `scripts/install-cosmic.sh` builds and installs 
 - **Notifications** stay COSMIC's: its service gets them, answers for them and lists them in the panel. The island
   listens beside it (D-Bus monitoring) and shows each as it comes only where COSMIC is set to show none itself, so none
   shows twice: `isle-cosmic --notifications isle` sets COSMIC's `max_notifications` to 0, `--notifications cosmic` puts
-  it back to 3, both at once. A package or an image can set it for everyone in
-  `/usr/share/cosmic/com.system76.CosmicNotifications/v1/max_notifications`. While the island isn't running none pops
+  it back to 3, both at once. While the island isn't running none pops
   up then; they are in the panel's list. Only COSMIC's service can tell an app that its button was pressed, so the
   island shows none; the pointer holds a notification, and a click puts it away. Do Not Disturb is COSMIC's own.
 - **The volume and the brightness** come from COSMIC's settings daemon as they change: the sound's changes on its socket
@@ -362,10 +370,10 @@ nothing of COSMIC's is changed. `scripts/install-cosmic.sh` builds and installs 
   bottom of the display has no switch, so it shows too; `"replace-osd": false` leaves them to it alone.
 - **Out of sight**, under a fullscreen app (no display takes the island's frames), alerts wait and a level is dropped.
 - **The keyboard.** The app in front keeps it until a field is clicked, or the island is opened with
-  `isle-cosmic --open [page]`, for a custom shortcut in COSMIC Settings. Opened so it stays until Esc, the shortcut
+  `isle-cosmic --open [page]`, which Super+N runs. Opened so it stays until Esc, the shortcut
   again, or a click elsewhere.
 - **The clock** is written as COSMIC's own is set (Settings → Time & Language), and the week starts on its day. COSMIC's
-  clock applet is in the middle of the panel, under the island: take it out of the panel's applets.
+  clock applet is in the middle of the panel, under the island, so setting Isle up takes it out.
 - **Settings** are GNOME's by the same names, in `~/.config/isle/cosmic.json`, read as the island is reached for. For
   example `{"island-shape": "pill", "open-on": "click", "devices-page": true}`. It knows `island-shape`, `island-monitor`, `open-on`,
   `hover-delay`, `island-motion-ms`, `clock-date`, `clock-format`, `clock-meridiem`, `lyrics-online`, `lyrics-netease`,

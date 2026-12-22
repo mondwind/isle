@@ -24,7 +24,8 @@ Each of these was installed with the command below and checked:
 | 51 | 26.10 | 45 | |
 
 Other systems with one of these GNOME Shell versions work the same way.
-Other desktops (KDE Plasma, Cinnamon, XFCE, COSMIC, …) cannot load GNOME
+COSMIC has an island of its own ([below](#on-the-cosmic-desktop)). Other
+desktops (KDE Plasma, Cinnamon, XFCE, …) cannot load GNOME
 Shell extensions, so Isle does not run there; nor does it run on ARM
 computers (Raspberry Pi and other ARM machines), for which there are no ready-built
 programs.
@@ -283,3 +284,27 @@ sign-in) and what to run.
 `journalctl -b -o cat /usr/bin/gnome-shell | grep -i isle`. Please
 [open an issue](https://github.com/zickrian/isle/issues) with what it says
 and the output of `gnome-shell --version`.
+
+## On the COSMIC desktop
+
+A first version, for COSMIC 1 on a 64-bit Intel or AMD PC, whatever the
+distribution. No root, nothing to compile:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mondwind/isle/cosmic/get-cosmic.sh | bash
+```
+
+The island is there at once. Setting it up changes three of your COSMIC
+settings, and says so: COSMIC's clock leaves the middle of the panel, where the
+island shows its own; notifications pop up in the island; and Super+N opens it,
+unless you use Super+N for something else. The same command updates it, and
+leaves these settings as you have them by then.
+
+- `~/.local/bin/isle-cosmic --undo` turns Isle off and puts the three settings
+  back; `--setup` brings it back.
+- `~/.local/bin/isle-cosmic-uninstall` does the same and removes Isle. Your
+  reminders and events stay.
+
+From source, with Rust 1.89 or newer and libxkbcommon's development files:
+`scripts/install-cosmic.sh`. What it has and hasn't yet is in
+[platforms.md](platforms.md#cosmic).
