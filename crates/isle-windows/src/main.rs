@@ -29,15 +29,11 @@ mod cava;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod clips;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod clock;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod desk;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod devices;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drop_light;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod edit;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fetch;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -54,8 +50,6 @@ mod look;
 mod lyrics;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod media;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod motion;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod notifications;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -79,21 +73,15 @@ mod report;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod settings;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod shape;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod share;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod shelf;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod spring;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod swipe;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod system;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod text_glow;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod timer;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toast;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -102,6 +90,10 @@ mod updating;
 mod usage;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod voice;
+
+// The rules Isle's Linux front ends drawn in Rust share with Windows'.
+#[cfg_attr(not(windows), allow(unused_imports))]
+use isle_core::{clock, edit, motion, shape, spring, timer};
 
 #[cfg(windows)]
 mod win;

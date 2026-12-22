@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use isle_core::pomodoro::{Phase, Pomodoro, PomodoroConfig, PomodoroView, TimerState, Transition};
+use crate::pomodoro::{Phase, Pomodoro, PomodoroConfig, PomodoroView, TimerState, Transition};
 use serde::{Deserialize, Serialize};
 
 /// What the Timer page's steppers set: the lengths of a focus session, a short break and a long break in minutes,

@@ -82,7 +82,7 @@ pub struct Transition {
 }
 
 /// What the UI needs to draw the timer at a given moment.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PomodoroView {
     pub phase: Phase,
     pub running: bool,
