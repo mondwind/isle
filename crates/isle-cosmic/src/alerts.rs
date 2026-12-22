@@ -15,13 +15,14 @@ use tiny_skia::Pixmap;
 
 use crate::bus::{Body, Call};
 use crate::canvas::{BLUE, GREEN, RED, Rect, Rgb, WHITE, figures, style};
-use crate::model::{Event, NowPlaying, Reminder, SystemEvent};
+use crate::model::{Event, NowPlaying, Phone, Reminder, SystemEvent};
 use crate::notes::{Note, Rank};
 use crate::pages::{Action, Cx, Draw, Page, music, pill};
 use crate::settings::Settings;
 
 const SHORT: Duration = Duration::from_millis(2600);
 const LONG: Duration = Duration::from_secs(8);
+const NOTICE: Duration = Duration::from_secs(4);
 /// A reminder or an event stays until someone has had this long to see it.
 const STICKY: Duration = Duration::from_secs(20);
 /// A notification that isn't kept anywhere.
@@ -49,6 +50,12 @@ pub enum Kind {
     Note(u32),
     /// Notifications that waited, as one.
     Notes(Vec<u32>),
+    /// A phone asks to connect.
+    Phone(String),
+    /// Files came from a phone: how many so far.
+    Received(usize),
+    Sharing,
+    Saved,
     /// An AI plan's limit: whose and which.
     Limit(String, String),
 }
@@ -74,7 +81,8 @@ pub struct Alert {
     pub subtitle: String,
     pub value: Option<String>,
     pub level: Option<Reading>,
-    pub button: Option<(&'static str, Call)>,
+    /// The last is the main one.
+    pub buttons: Vec<(&'static str, Action)>,
     pub length: Duration,
     /// Its time runs only while someone is at the computer.
     pub sticky: bool,
@@ -103,7 +111,7 @@ impl Alert {
             subtitle: subtitle.into(),
             value: None,
             level: None,
-            button: None,
+            buttons: Vec::new(),
             length: SHORT,
             sticky: false,
             instant: false,
@@ -126,13 +134,22 @@ impl Alert {
         !self.urgent
             && matches!(
                 self.kind,
-                Power | Network | Device(_) | Event(_) | Note(_) | Notes(_) | Limit(..)
+                Power
+                    | Network
+                    | Device(_)
+                    | Event(_)
+                    | Note(_)
+                    | Notes(_)
+                    | Limit(..)
+                    | Received(_)
+                    | Sharing
+                    | Saved
             )
     }
 
     /// Whether the pointer resting on it holds it to be read, instead of opening the island over it.
     pub fn holds(&self) -> bool {
-        self.button.is_some()
+        !self.buttons.is_empty()
     }
 }
 
@@ -197,6 +214,65 @@ pub fn of_limit(plan: String, limit: &str, percent: f64, when: &str, settings: &
     alert.value = Some(format!("{:.0}%", percent.round()));
     alert.length = STICKY;
     alert.page = Page::Usage;
+    alert
+}
+
+/// A phone asks to connect: the code its page shows is to be the same.
+pub fn of_phone(phone: &Phone) -> Alert {
+    let answer = |on| crate::pages::call("Share1", "Answer", Body::TextFlag(phone.id.clone(), on));
+    let title = format!("Allow {}?", phone.device);
+    let line = format!("Code {} \u{b7} {}", phone.code, phone.address);
+    let badge = Badge::Icon("smartphone-symbolic", None);
+    let mut alert = Alert::new(Kind::Phone(phone.id.clone()), badge, title, line);
+    alert.buttons = vec![("Deny", answer(false)), ("Allow", answer(true))];
+    alert.length = STICKY;
+    alert.sticky = true;
+    alert.instant = true;
+    alert.page = Page::Shelf;
+    alert
+}
+
+/// `name` came from a phone, the last of `count`.
+pub fn of_received(name: String, count: usize) -> Alert {
+    let badge = Badge::Icon("smartphone-symbolic", Some(GREEN));
+    let mut alert = if count > 1 {
+        let title = format!("{count} files from your phone");
+        Alert::new(Kind::Received(count), badge, title, "On the shelf")
+    } else {
+        let line = "From your phone \u{b7} on the shelf";
+        Alert::new(Kind::Received(count), badge, name, line)
+    };
+    alert.length = NOTICE;
+    alert.page = Page::Shelf;
+    alert
+}
+
+pub fn of_network_gone() -> Alert {
+    let badge = Badge::Icon("smartphone-symbolic", None);
+    let line = "This computer\u{2019}s network changed";
+    let mut alert = Alert::new(Kind::Sharing, badge, "Phone sharing stopped", line);
+    alert.length = NOTICE;
+    alert
+}
+
+/// A file of the shelf's was saved into Downloads, or why not.
+pub fn of_saved(done: Result<std::path::PathBuf, String>) -> Alert {
+    let mut alert = match done {
+        Ok(path) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let badge = Badge::Icon("save-symbolic", Some(GREEN));
+            let mut alert = Alert::new(Kind::Saved, badge, "Saved to Downloads", name);
+            let folder = path.parent().unwrap_or(&path);
+            let show = Action::OpenFile(crate::files::uri(folder));
+            alert.buttons = vec![("Show", show)];
+            alert
+        }
+        Err(why) => {
+            let badge = Badge::Icon("warning-symbolic", Some(RED));
+            Alert::new(Kind::Saved, badge, "Couldn\u{2019}t save to Downloads", why)
+        }
+    };
+    alert.length = NOTICE;
     alert
 }
 
@@ -341,14 +417,10 @@ pub fn of_phase(finished: &str, next: &str, view: &PomodoroView) -> Option<Alert
     };
     let (title, line, button) = timer::finished(transition, view);
     let mut alert = Alert::new(Kind::Timer, Badge::Icon("timer-fill", None), title, line);
-    alert.button = button.map(|words| {
-        let start = Call {
-            interface: "Pomodoro1",
-            method: "Start",
-            body: Body::None,
-        };
+    alert.buttons.extend(button.map(|words| {
+        let start = crate::pages::call("Pomodoro1", "Start", Body::None);
         (words, start)
-    });
+    }));
     alert.length = LONG;
     alert.page = Page::Timer;
     alert.chime = true;
@@ -470,8 +542,11 @@ pub fn width(c: &mut Draw, alert: &Alert) -> f32 {
     if alert.level.is_some() {
         width += BAR + 8.0 + PERCENT_ROOM + 16.0;
     }
-    if let Some((button, _)) = &alert.button {
-        width += c.measure(button, style(12.0, 600)) + 26.0 + 16.0;
+    for (button, _) in &alert.buttons {
+        width += c.measure(button, style(12.0, 600)) + 26.0 + 6.0;
+    }
+    if !alert.buttons.is_empty() {
+        width += 10.0;
     }
     let least = match alert.kind {
         Kind::Song => 300.0,
@@ -528,18 +603,16 @@ pub fn draw(
         }
     }
     let mut right = area.right() - PAD - 6.0;
-    if let Some((words, call)) = &alert.button {
+    for (i, (words, action)) in alert.buttons.iter().rev().enumerate() {
         let wide = c.measure(words, style(12.0, 600)) + 26.0;
-        right -= wide - 4.0;
-        pill(
-            c,
-            words,
-            right,
-            area.cy(),
-            false,
-            Action::Call(call.clone()),
-        );
-        right -= 12.0;
+        right -= if i == 0 { wide - 4.0 } else { wide };
+        // One that turns another down stands out from it.
+        let main = i == 0 && alert.buttons.len() > 1;
+        pill(c, words, right, area.cy(), main, action.clone());
+        right -= 6.0;
+    }
+    if !alert.buttons.is_empty() {
+        right -= 6.0;
     }
     if let (Some(reading), Some(moving)) = (&alert.level, moving) {
         c.ending(&reading.text, PERCENT, right, area.cy(), WHITE, 1.0);
@@ -672,7 +745,7 @@ mod tests {
         let view = timer::idle_view(&Default::default());
         let alert = of_phase("focus", "short_break", &view).unwrap();
         assert_eq!(alert.title, "Focus session done");
-        assert!(alert.button.is_some());
+        assert!(!alert.buttons.is_empty());
         assert!(of_phase("nap", "focus", &view).is_none());
     }
 }

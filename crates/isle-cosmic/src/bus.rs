@@ -4,20 +4,26 @@
 //! The island's side of D-Bus, on a thread of its own: isled's properties and signals come in, the island's calls go
 //! out, and `isle-cosmic --open` reaches the island that runs.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use log::{debug, warn};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
+use tiny_skia::Pixmap;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zbus::fdo::{DBusProxy, PropertiesProxy, RequestNameFlags, RequestNameReply};
 use zbus::names::InterfaceName;
 use zbus::proxy::CacheProperties;
 use zbus::{Connection, MatchRule, Message, MessageStream, interface, message};
 
+use crate::clipboard::Copied;
+
 const DAEMON: &str = "io.github.zickrian.isle.Daemon";
 const DAEMON_PATH: &str = "/io/github/zickrian/isle/Daemon";
 /// The interfaces the island shows, before `io.github.zickrian.isle.`.
-const INTERFACES: [&str; 7] = [
+const INTERFACES: [&str; 10] = [
     "Media1",
     "Pomodoro1",
     "Todo1",
@@ -25,6 +31,9 @@ const INTERFACES: [&str; 7] = [
     "Reminders1",
     "System1",
     "Usage1",
+    "Clipboard1",
+    "Shelf1",
+    "Share1",
 ];
 const PREFIX: &str = "io.github.zickrian.isle.";
 
@@ -48,6 +57,22 @@ pub enum Said {
     NoteGone(u32),
     /// A limit of an AI plan is nearly used up: whose, which, its share (%) and when it resets (ms since 1970).
     Limit(String, String, f64, i64),
+    /// Something was copied.
+    Copied(Copied),
+    /// isled keeps the last text copied as this.
+    Added(u64),
+    /// A copy's whole text.
+    Text(String),
+    /// The copies that hold these words anywhere.
+    Found(String, Vec<u64>),
+    /// What a file on the shelf looks like.
+    Preview(String, Option<Arc<Pixmap>>),
+    /// Files were dropped on the island.
+    Dropped(Vec<String>),
+    /// A phone sent a file.
+    Received(String),
+    /// A file was saved, or why not.
+    Saved(Result<PathBuf, String>),
     /// Open on a page ("" for the usual one), or close if it is open there.
     Toggle(String),
 }
@@ -65,6 +90,11 @@ pub enum Body {
     Text(String),
     Texts(String, String),
     IdFlag(u64, bool),
+    TextFlag(String, bool),
+    /// Files, or a picture, and the app they were copied in.
+    Uris(Vec<String>, String),
+    Bytes(Vec<u8>, String),
+    Files(Vec<String>),
     Note(u32),
     Times(Vec<Stretch>),
 }
@@ -168,7 +198,7 @@ struct Own(Sender<Said>);
 impl Own {
     /// Opens the island on `page` with the keyboard in it, or closes it when it is open there.
     fn toggle(&self, page: &str) -> zbus::fdo::Result<()> {
-        if !page.is_empty() && crate::pages::Page::from_id(page).is_none() {
+        if !page.is_empty() && crate::pages::place(page).is_none() {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "no page called `{page}`"
             )));
@@ -321,6 +351,9 @@ fn hear(signal: &Message, said: &Sender<Said>) -> anyhow::Result<()> {
             let (plan, limit, percent, resets) = signal.body().deserialize()?;
             said.send(Said::Limit(plan, limit, percent, resets)).ok();
         }
+        ("Share1", "Received") => {
+            said.send(Said::Received(signal.body().deserialize()?)).ok();
+        }
         ("System1", "Event") => {
             said.send(Said::System(signal.body().deserialize()?)).ok();
         }
@@ -328,9 +361,6 @@ fn hear(signal: &Message, said: &Sender<Said>) -> anyhow::Result<()> {
     }
     Ok(())
 }
-
-/// The calls whose answer the island shows.
-const ANSWERED: [&str; 1] = ["GetStats"];
 
 async fn send(bus: &Connection, said: &Sender<Said>, call: &Call) -> zbus::Result<()> {
     if let Body::Note(id) = call.body {
@@ -361,13 +391,27 @@ async fn send(bus: &Connection, said: &Sender<Said>, call: &Call) -> zbus::Resul
         Body::Text(text) => call!(&(text,)),
         Body::Texts(a, b) => call!(&(a, b)),
         Body::IdFlag(id, on) => call!(&(id, on)),
+        Body::TextFlag(text, on) => call!(&(text, on)),
+        Body::Uris(uris, app) => call!(&(uris, app)),
+        Body::Bytes(bytes, app) => call!(&(bytes, app)),
+        Body::Files(uris) => call!(&(uris,)),
         Body::Times(times) => call!(&(times,)),
         Body::Note(_) => return Ok(()),
     }?;
-    if ANSWERED.contains(&call.method) {
-        let json = answer.body().deserialize()?;
-        let (interface, method) = (call.interface.to_owned(), call.method.to_owned());
-        said.send(Said::Property(interface, method, json)).ok();
-    }
+    let answer = answer.body();
+    let answer = match (call.interface, call.method, &call.body) {
+        ("AppUsage1", "GetStats", _) | ("Share1", "Code", _) => Said::Property(
+            call.interface.to_owned(),
+            call.method.to_owned(),
+            answer.deserialize()?,
+        ),
+        ("Clipboard1", "AddText", _) => Said::Added(answer.deserialize()?),
+        ("Clipboard1", "GetText", _) => Said::Text(answer.deserialize()?),
+        ("Clipboard1", "Search", Body::Text(words)) => {
+            Said::Found(words.clone(), answer.deserialize()?)
+        }
+        _ => return Ok(()),
+    };
+    said.send(answer).ok();
     Ok(())
 }

@@ -8,6 +8,9 @@ mod alerts;
 mod apps;
 mod bus;
 mod canvas;
+mod clipboard;
+mod drag;
+mod files;
 mod icons;
 mod island;
 mod levels;
@@ -31,7 +34,8 @@ Without an option it shows the island, until the session ends.
 
   --open [PAGE]  opens the island that runs, with the keyboard in it, or closes
                  it when it is open there: home, music, notifications, timer,
-                 reminders, calendar, apps, devices or usage. For a shortcut in COSMIC Settings.
+                 reminders, clipboard, files, calendar, apps,
+                 devices or usage. For a shortcut in COSMIC Settings.
   --setup        sets it up for you: makes room for it in COSMIC's panel, shows
                  notifications in it, opens it with Super+N, and starts it with
                  your session

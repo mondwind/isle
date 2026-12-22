@@ -22,18 +22,22 @@ futures-util.workspace = true
 image = { workspace = true, features = ["jpeg", "webp"] }
 jiff.workspace = true
 log.workspace = true
+# A file's thumbnail is found by the MD5 of its address, as every desktop keeps them.
+md5 = "0.8"
 # Isle's icons are SVG; none of them has text or pictures in it.
 resvg = { version = "0.51", default-features = false }
 # COSMIC writes its settings and what its sound does as RON.
 ron = "0.12"
 # The pipe COSMIC's settings daemon hands over for the sound's changes comes beside a message on its socket.
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["event", "fs", "net", "pipe"] }
 serde.workspace = true
 serde_json.workspace = true
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
 tiny-skia = "0.12"
 tokio.workspace = true
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# A virtual keyboard, for pasting from the clipboard history.
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # COSMIC's own protocol (see protocols/), which tells when the panel comes over the island.
 wayland-scanner = "0.31"

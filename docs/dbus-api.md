@@ -9,8 +9,9 @@ milliseconds unless the name says `_us` (microseconds).
 Methods that read what the user copied (`Clipboard1.GetText` and `Search`), steer the
 assistant (every `Assistant1` method but `ClearChat`), answer an AI agent
 (`Agents1.Resolve` and `SetPresent`), change an AI's settings (`Agents1.SetHooked`) or share
-with a phone (`Share1.Start`, `Stop` and `Answer`) answer GNOME Shell only, where the extension runs; any other caller gets
-`org.freedesktop.DBus.Error.AccessDenied`.
+with a phone (`Share1.Start`, `Stop` and `Answer`) answer the island only: GNOME Shell,
+where the extension runs, or, where no GNOME Shell does, the owner of `io.github.zickrian.isle.Cosmic`. "GNOME Shell
+only" below means these. Any other caller gets `org.freedesktop.DBus.Error.AccessDenied`.
 
 `isled --version`, `isled --doctor` (what works: the service, speech
 recognition, each AI's install and sign-in, and whether its alerts are on) and
@@ -416,4 +417,4 @@ Not `isled`'s: the island on COSMIC (`isle-cosmic`) owns `io.github.zickrian.isl
 
 | Member | Type | Meaning |
 |---|---|---|
-| `Toggle(s page)` | | Opens the island on `page` (`home`, `music`, `timer`, `todo`, `calendar`, `devices`, or `""` for the usual one) with the keyboard in it; open there already, closes it; on another page, turns to it. `isle-cosmic --open [page]` calls it. |
+| `Toggle(s page)` | | Opens the island on `page` (`home`, `music`, `notifications`, `timer`, `todo`, `shelf`, `clipboard`, `files`, `calendar`, `apps`, `usage`, `devices`, or `""` for the usual one) with the keyboard in it; open there already, closes it; on another page, turns to it. `isle-cosmic --open [page]` calls it. |

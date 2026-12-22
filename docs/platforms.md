@@ -343,12 +343,11 @@ runs `isle-cosmic --setup`.
   or, where the user changed one since, taking only Isle's part out. Run again it changes no setting, so an update
   doesn't undo what the user made of them. COSMIC follows its settings' files, so both show at once.
 
-- **What it has.** The closed island (clock, cover and bars, timer), Home, Music with lyrics, Timer, Reminders, Calendar
-  (Isle's own events) and Devices; alerts for the volume, the brightness, notifications, power, a low battery, a lost
-  network, Bluetooth, a new song, the timer, reminders and events; the notch and the pill, in black.
-- **What it hasn't yet.** A Notifications page and buttons on notifications, calls, the Shelf and the clipboard, phone sharing, app
-  usage, AI usage, agents and the assistant, Glass, a settings window, and input methods. Those
-  `isled` answers GNOME Shell alone (see [dbus-api.md](dbus-api.md)) need it to know the island on COSMIC first.
+- **What it has.** The closed island (clock, cover and bars, timer), Home and its cards, Music with lyrics,
+  Notifications, Timer, Reminders, the Shelf (clipboard history, files, sharing with a phone), Calendar (Isle's own
+  events), Apps, Usage and Devices; alerts for the volume, the brightness, notifications, power, a low battery, a lost
+  network, Bluetooth, a new song, the timer, reminders, events, AI limits and phones; the notch and the pill, in black.
+- **What it hasn't yet.** Calls, agents and the assistant, Glass, a settings window, and input methods.
 - **Its window.** One layer-shell surface the size of the open island, see-through round it and never resized, so
   nothing is laid out while the island moves; only the island takes the pointer. It is on the `top` layer: over the
   panel, under a fullscreen app. Of two surfaces on a layer the later is on top, so when a panel comes after the island
@@ -364,20 +363,29 @@ runs `isle-cosmic --setup`.
   shows twice: `isle-cosmic --notifications isle` sets COSMIC's `max_notifications` to 0, `--notifications cosmic` puts
   it back to 3, both at once. While the island isn't running none pops
   up then; they are in the panel's list. Only COSMIC's service can tell an app that its button was pressed, so the
-  island shows none; the pointer holds a notification, and a click puts it away. Do Not Disturb is COSMIC's own.
+  island shows none; a click brings the app's window to the front, on the alert as on the Notifications page. What is
+  put away on the page leaves COSMIC's list too. Do Not Disturb is COSMIC's own, and the page's bell switches it.
+- **The other windows** (`zcosmic_toplevel_info_v1`): the one in front is the app Apps counts time for, and the one
+  something copied came from.
+- **The Shelf.** What is copied is read through `ext-data-control`; what a password manager marks as secret, or
+  comes from an app in `clipboard-ignored-apps`, is left alone. A pick is put on the clipboard and pasted with a virtual
+  keyboard: Ctrl+V, or Ctrl+Shift+V in a terminal. Files are dragged in and out of the island itself, so
+  `isle-shelf` isn't used; the island opens as a drag is over it, not as it comes near. COSMIC doesn't tell when the
+  screen is shared, so the Shelf isn't hidden then.
 - **The volume and the brightness** come from COSMIC's settings daemon as they change: the sound's changes on its socket
   (`com.system76.CosmicSettings.Audio`, COSMIC 1.10), the brightness on the session bus. COSMIC's own indicator at the
   bottom of the display has no switch, so it shows too; `"replace-osd": false` leaves them to it alone.
 - **Out of sight**, under a fullscreen app (no display takes the island's frames), alerts wait and a level is dropped.
 - **The keyboard.** The app in front keeps it until a field is clicked, or the island is opened with
   `isle-cosmic --open [page]`, which Super+N runs. Opened so it stays until Esc, the shortcut
-  again, or a click elsewhere.
+  again, or a click elsewhere. COSMIC leaves the keyboard with a layer that no longer asks for it, so the island hands
+  it back to the window in front itself.
 - **The clock** is written as COSMIC's own is set (Settings → Time & Language), and the week starts on its day. COSMIC's
   clock applet is in the middle of the panel, under the island, so setting Isle up takes it out.
 - **Settings** are GNOME's by the same names, in `~/.config/isle/cosmic.json`, read as the island is reached for. For
   example `{"island-shape": "pill", "open-on": "click", "devices-page": true}`. It knows `island-shape`, `island-monitor`, `open-on`,
   `hover-delay`, `island-motion-ms`, `clock-date`, `clock-format`, `clock-meridiem`, `lyrics-online`, `lyrics-netease`,
   `album-covers`, `track-peek`, `chimes`, `replace-osd`, `notification-seconds`, `alert-power`, `alert-network`, `alert-bluetooth`, `alert-bluetooth-battery`,
-  `event-alerts`, `event-alert-minutes`, `devices-page` and `hidden-pages`, and `reduce-motion` of its own.
+  `event-alerts`, `event-alert-minutes`, `devices-page`, `hidden-pages`, `home-cards`, `clipboard-history` and `clipboard-ignored-apps`, and `reduce-motion` of its own.
 - **At rest** it wakes once a minute, for the clock. The bars move while music plays, someone is at the computer and
   nothing is fullscreen.

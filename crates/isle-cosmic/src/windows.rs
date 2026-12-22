@@ -72,6 +72,16 @@ impl Windows {
         }
     }
 
+    /// Gives the window in front the keyboard.
+    pub fn refocus(&self, seat: &WlSeat) {
+        let front = self.all.iter().find(|other| other.front);
+        if let (Some(manager), Some(handle)) =
+            (&self.manager, front.and_then(|other| other.cosmic.as_ref()))
+        {
+            manager.activate(handle, seat);
+        }
+    }
+
     fn of(&mut self, handle: &ExtForeignToplevelHandleV1) -> Option<&mut Other> {
         self.all.iter_mut().find(|other| other.handle == *handle)
     }

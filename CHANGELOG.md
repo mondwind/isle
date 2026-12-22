@@ -9,8 +9,9 @@ All notable changes to Isle are listed here. The format follows
 ### Added
 
 - **The island on COSMIC** (`get-cosmic.sh`): the notch or the pill over COSMIC's panel, with Home, Music and
-  lyrics, Timer, Reminders, Calendar and Devices, and alerts for the volume, the brightness, notifications, power, the
-  network, Bluetooth, new songs, the timer, reminders and events. Installing it sets it up: COSMIC's clock makes room,
+  lyrics, Notifications, Timer, Reminders, the Shelf with clipboard history and phone sharing, Calendar, Apps, Usage and
+  Devices, and alerts for the volume, the brightness, notifications, power, the network, Bluetooth, new songs, the timer,
+  reminders and events. Installing it sets it up: COSMIC's clock makes room,
   notifications come to the island and Super+N opens it; removing it puts COSMIC's settings back. It is a first version;
   what it lacks is in `docs/platforms.md`.
 

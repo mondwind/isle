@@ -19,6 +19,36 @@ const SIDE: u32 = 60;
 
 /// The picture at `path`, cut to a square `side` pixels wide; none for one that can't be read.
 pub fn square(path: &Path, side: u32) -> Option<Pixmap> {
+    filling(path, side, side)
+}
+
+/// The same, cut to `width` by `height`.
+pub fn filling(path: &Path, width: u32, height: u32) -> Option<Pixmap> {
+    cut(&read(path)?, width, height)
+}
+
+/// All of the picture at `path`, in the middle of a square `side` pixels wide.
+pub fn whole(path: &Path, side: u32) -> Option<Pixmap> {
+    let picture = read(path)?.resize(side, side, image::imageops::FilterType::Triangle);
+    let mut square = image::RgbaImage::new(side, side);
+    let (x, y) = ((side - picture.width()) / 2, (side - picture.height()) / 2);
+    image::imageops::overlay(&mut square, &picture, x.into(), y.into());
+    cut(&square.into(), side, side)
+}
+
+/// The picture at `path` as a PNG.
+pub fn png(path: &Path) -> Option<Vec<u8>> {
+    if path.extension().is_some_and(|ending| ending == "png") {
+        return std::fs::read(path).ok();
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    read(path)?
+        .write_to(&mut png, image::ImageFormat::Png)
+        .ok()?;
+    Some(png.into_inner())
+}
+
+fn read(path: &Path) -> Option<DynamicImage> {
     if !small(path, BYTES) {
         return None;
     }
@@ -30,18 +60,18 @@ pub fn square(path: &Path, side: u32) -> Option<Pixmap> {
     limits.max_image_width = Some(MOST);
     limits.max_image_height = Some(MOST);
     reader.limits(limits);
-    cut(&reader.decode().ok()?, side)
+    reader.decode().ok()
 }
 
 fn small(path: &Path, most: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= most)
 }
 
-fn cut(picture: &DynamicImage, side: u32) -> Option<Pixmap> {
+fn cut(picture: &DynamicImage, width: u32, height: u32) -> Option<Pixmap> {
     let picture = picture
-        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+        .resize_to_fill(width, height, image::imageops::FilterType::Triangle)
         .into_rgba8();
-    let mut pixmap = Pixmap::new(side, side)?;
+    let mut pixmap = Pixmap::new(width, height)?;
     for (to, from) in pixmap.pixels_mut().iter_mut().zip(picture.pixels()) {
         let [r, g, b, a] = from.0;
         *to = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
@@ -81,7 +111,7 @@ pub fn from_pixels(
     } else {
         image::RgbaImage::from_raw(width, height, packed)?.into()
     };
-    cut(&picture, SIDE)
+    cut(&picture, SIDE, SIDE)
 }
 
 /// The picture or icon in the file at `path`.

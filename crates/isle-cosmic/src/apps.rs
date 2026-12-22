@@ -22,6 +22,8 @@ const MOST: usize = 1000;
 /// An app as its desktop file describes it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct App {
+    /// Its desktop file's name.
+    pub id: String,
     pub name: String,
     pub icon: String,
 }
@@ -29,6 +31,14 @@ pub struct App {
 /// The app whose windows are called `id`; none without a desktop file.
 pub fn find(id: &str) -> Option<App> {
     find_in(&folders(), id)
+}
+
+/// What isled knows the app by whose windows are called `window`, and its name.
+pub fn known(window: &str) -> (String, String) {
+    match find(window) {
+        Some(app) => (app.id, app.name),
+        None => (format!("window:{window}"), window.to_owned()),
+    }
 }
 
 fn folders() -> Vec<PathBuf> {
@@ -59,7 +69,10 @@ fn find_in(folders: &[PathBuf], id: &str) -> Option<App> {
 
 fn read(path: &Path) -> Option<App> {
     let text = std::fs::read_to_string(path).ok()?;
-    let mut app = App::default();
+    let mut app = App {
+        id: path.file_name()?.to_string_lossy().into_owned(),
+        ..App::default()
+    };
     let lines = text.lines().map(str::trim);
     let entry = lines
         .skip_while(|line| *line != "[Desktop Entry]")
@@ -78,12 +91,15 @@ fn read(path: &Path) -> Option<App> {
 /// What an app's row is drawn with: its icon, and the colour that is mostly in it.
 #[derive(Debug, Clone, Default)]
 pub struct Looks {
+    /// None for one that is not installed.
+    pub name: String,
     pub icon: Option<Arc<Pixmap>>,
     pub ink: Option<Rgb>,
 }
 
 pub fn looks(id: &str) -> Looks {
-    let icon = find(id).and_then(|app| {
+    let app = find(id);
+    let icon = app.as_ref().and_then(|app| {
         if app.icon.starts_with('/') {
             pictures::from_file(Path::new(&app.icon))
         } else {
@@ -91,6 +107,7 @@ pub fn looks(id: &str) -> Looks {
         }
     });
     Looks {
+        name: app.map(|app| app.name).unwrap_or_default(),
         ink: icon.as_ref().and_then(ink),
         icon: icon.map(Arc::new),
     }

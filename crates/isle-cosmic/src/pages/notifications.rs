@@ -16,7 +16,7 @@ const CAPTION: f32 = 18.0;
 const MORE: f32 = 3.0;
 
 /// How long ago, in a word: "now", "5m", "2h", "Mon", "12 Oct".
-fn ago(at_ms: i64, now_ms: i64, tz: &jiff::tz::TimeZone) -> String {
+pub fn ago(at_ms: i64, now_ms: i64, tz: &jiff::tz::TimeZone) -> String {
     let minutes = (now_ms - at_ms).max(0) / 60_000;
     match minutes {
         0 => "now".into(),

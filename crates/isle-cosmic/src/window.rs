@@ -14,7 +14,8 @@ use smithay_client_toolkit::compositor::{
 };
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
-use smithay_client_toolkit::reexports::calloop::channel::{Event, channel};
+use smithay_client_toolkit::reexports::calloop::channel::{Event, Sender, channel};
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
@@ -37,6 +38,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
     self, ExtIdleNotificationV1,
 };
@@ -50,11 +52,16 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer as WlrLayer;
 
 use crate::bus::{self, Bus, Said};
 use crate::canvas::Rect;
-use crate::island::{Button, Face, HEIGHT, Island, Key, Keyboard, Now, Over, View, WIDTH};
+use crate::clipboard::{Clipboard, is_terminal};
+use crate::drag::Drags;
+use crate::files;
+use crate::island::{Button, Face, HEIGHT, Island, Key, Keyboard, Now, Over, View, WIDTH, Want};
 use crate::overlap::zcosmic_overlap_notification_v1::{self, ZcosmicOverlapNotificationV1};
 use crate::overlap::zcosmic_overlap_notify_v1::ZcosmicOverlapNotifyV1;
 use crate::protocols::toplevel_info::zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1;
@@ -63,6 +70,8 @@ use crate::settings::{CosmicClock, Places, Settings};
 use crate::windows::Windows;
 
 /// Without a key or the pointer for this long, nobody is there: the bars rest and reminders wait.
+/// Time for the window in front to get the keyboard back before pasting.
+const PASTE_AFTER: Duration = Duration::from_millis(150);
 const IDLE_MS: u32 = 60_000;
 /// And this long, no app is in use any more.
 const AWAY_MS: u32 = 300_000;
@@ -96,7 +105,9 @@ pub fn run() -> anyhow::Result<()> {
     let cursors = CursorShapeManager::bind(&globals, &qh).ok();
 
     let (said, heard) = channel();
-    let bus = bus::start(said)?;
+    let bus = bus::start(said.clone())?;
+    let clipboard = Clipboard::new(&globals, &qh, said.clone());
+    let drags = Drags::new(&globals, &qh);
     events
         .handle()
         .insert_source(heard, |event, (), window: &mut Window| {
@@ -130,6 +141,10 @@ pub fn run() -> anyhow::Result<()> {
         idle: None,
         away: None,
         windows,
+        clipboard,
+        typed_into: false,
+        drags,
+        said,
         overlaps,
         cursors,
         qh,
@@ -144,6 +159,7 @@ pub fn run() -> anyhow::Result<()> {
         keyboard: None,
         pointer: None,
         pointer_seat: None,
+        pressed_at: 0,
         modifiers: Modifiers::default(),
         next: None,
     };
@@ -223,6 +239,8 @@ pub struct Window {
     seats: SeatState,
     outputs: OutputState,
     events: LoopHandle<'static, Window>,
+    /// The keyboard is the island's.
+    typed_into: bool,
     compositor: CompositorState,
     layers: LayerShell,
     shm: Shm,
@@ -234,6 +252,9 @@ pub struct Window {
     /// Tells once nobody has been there for minutes.
     away: Option<ExtIdleNotificationV1>,
     pub windows: Windows,
+    pub clipboard: Clipboard,
+    pub drags: Drags,
+    said: Sender<Said>,
     overlaps: Option<ZcosmicOverlapNotifyV1>,
     cursors: Option<CursorShapeManager>,
     qh: QueueHandle<Window>,
@@ -251,6 +272,8 @@ pub struct Window {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<Pointer>,
     pointer_seat: Option<wl_seat::WlSeat>,
+    /// The last press's serial: a drag starts from it.
+    pressed_at: u32,
     modifiers: Modifiers,
     /// When something is due, or the island next changes by itself.
     next: Option<Instant>,
@@ -520,10 +543,8 @@ impl Window {
         for call in self.island.calls() {
             self.bus.call(call.interface, call.method, call.body);
         }
-        for apps in self.island.raises() {
-            if let Some(seat) = self.seats.seats().next() {
-                self.windows.raise(&apps, &seat);
-            }
+        for want in self.island.wants() {
+            self.want(want);
         }
         if self.island.chimes() {
             chime();
@@ -628,6 +649,7 @@ impl Window {
             if !surface.ready || surface.keyboard == wanted {
                 continue;
             }
+            let gives_up = index == self.home && wanted == Keyboard::None;
             surface.keyboard = wanted;
             surface.layer.set_keyboard_interactivity(match wanted {
                 Keyboard::None => KeyboardInteractivity::None,
@@ -635,6 +657,112 @@ impl Window {
                 Keyboard::Now => KeyboardInteractivity::Exclusive,
             });
             surface.layer.commit();
+            // COSMIC takes the keyboard from no layer by itself: the window behind would hear nothing until clicked.
+            let seat = self.seats.seats().next();
+            if let Some(seat) = seat.filter(|_| gives_up && self.typed_into) {
+                self.windows.refocus(&seat);
+            }
+        }
+    }
+
+    fn want(&mut self, want: Want) {
+        // Files may be on a slow disk: they are read elsewhere.
+        let elsewhere = |work: Box<dyn FnOnce() -> Said + Send>| {
+            let said = self.said.clone();
+            std::thread::spawn(move || said.send(work()).ok());
+        };
+        match want {
+            Want::Raise(apps) => {
+                if let Some(seat) = self.seats.seats().next() {
+                    self.windows.raise(&apps, &seat);
+                }
+            }
+            Want::Put(put) => self.clipboard.put(put, &self.qh),
+            Want::Paste => {
+                let paste = Timer::from_duration(PASTE_AFTER);
+                let done = self.events.insert_source(paste, |_, (), window| {
+                    if let Some(app) = window.windows.front() {
+                        window.clipboard.paste(is_terminal(app), &window.qh);
+                    }
+                    TimeoutAction::Drop
+                });
+                if let Err(err) = done {
+                    warn!("nothing could be pasted: {err}");
+                }
+            }
+            Want::Preview(uri) => elsewhere(Box::new(move || {
+                let picture = files::preview(&uri);
+                Said::Preview(uri, picture)
+            })),
+            Want::Save(uri) => elsewhere(Box::new(move || {
+                Said::Saved(files::save(&uri).map_err(|err| err.to_string()))
+            })),
+            Want::Open(uri) => files::open(&uri),
+            Want::Drag(uri) => self.drag_out(uri),
+        }
+    }
+
+    /// `uri` is dragged out of the island, its picture under the pointer.
+    fn drag_out(&mut self, uri: String) {
+        let icon = self
+            .island
+            .preview(&uri)
+            .and_then(|picture| self.drag_icon(&picture));
+        let from = self
+            .surfaces
+            .get(self.home)
+            .map(|s| s.layer.wl_surface().clone());
+        let started = from.is_some_and(|from| {
+            self.drags
+                .start(vec![uri], &from, icon, self.pressed_at, &self.qh)
+        });
+        if !started {
+            self.island.dragged(&Now::read());
+        }
+    }
+
+    fn drag_icon(
+        &mut self,
+        picture: &tiny_skia::Pixmap,
+    ) -> Option<(wl_surface::WlSurface, Buffer)> {
+        let (w, h) = (picture.width() as i32, picture.height() as i32);
+        let format = wl_shm::Format::Argb8888;
+        let (buffer, pixels) = self.pool.create_buffer(w, h, w * 4, format).ok()?;
+        for (to, from) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(picture.pixels())
+        {
+            *to = [from.blue(), from.green(), from.red(), from.alpha()];
+        }
+        Some((self.compositor.create_surface(&self.qh), buffer))
+    }
+
+    /// Files are dragged over the island or off it, or dropped on it.
+    pub fn dragged_over(&mut self, over: bool) -> bool {
+        if over {
+            self.reread();
+        }
+        let takes = self.island.drag(over, &Now::read());
+        self.changed();
+        takes
+    }
+
+    pub fn drag_over(&mut self) {
+        self.island.dragged(&Now::read());
+        self.changed();
+    }
+
+    pub fn said(&self) -> Sender<Said> {
+        self.said.clone()
+    }
+
+    /// Whether a drag over `surface` is over the island, which comes there.
+    pub fn takes_drag(&mut self, surface: &wl_surface::WlSurface) -> bool {
+        match self.which(surface) {
+            Some(index) => self.come(index, true),
+            None => false,
         }
     }
 
@@ -732,6 +860,8 @@ fn key(event: &KeyEvent, held: &Modifiers) -> Option<Key> {
         Keysym::Page_Up if held.ctrl => Key::Page(false),
         Keysym::Left | Keysym::KP_Left => Key::Left { word, extend },
         Keysym::Right | Keysym::KP_Right => Key::Right { word, extend },
+        Keysym::Up | Keysym::KP_Up => Key::Up,
+        Keysym::Down | Keysym::KP_Down => Key::Down,
         Keysym::Home | Keysym::KP_Home => Key::Home { extend },
         Keysym::End | Keysym::KP_End => Key::End { extend },
         Keysym::BackSpace => Key::Backspace { word },
@@ -935,6 +1065,8 @@ impl SeatHandler for Window {
             }
             _ => {}
         }
+        self.clipboard.seat(&seat, qh);
+        self.drags.seat(&seat, qh);
         if self.idle.is_none() {
             self.idle = self
                 .idle_notifier
@@ -988,6 +1120,7 @@ impl KeyboardHandler for Window {
         _: &[Keysym],
     ) {
         if self.ours(surface) {
+            self.typed_into = true;
             self.island.focus(true, &Now::read());
             self.changed();
         }
@@ -1002,6 +1135,7 @@ impl KeyboardHandler for Window {
         _: u32,
     ) {
         if self.ours(surface) {
+            self.typed_into = false;
             self.island.focus(false, &Now::read());
             self.changed();
         }
@@ -1092,7 +1226,8 @@ impl PointerHandler for Window {
                     self.island.point(None, &Now::read());
                 }
                 PointerEventKind::Motion { .. } => self.island.point(Some(at), &Now::read()),
-                PointerEventKind::Press { button, .. } => {
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.pressed_at = *serial;
                     let button = match *button {
                         LEFT => Button::Left,
                         MIDDLE => Button::Middle,
@@ -1153,6 +1288,9 @@ silent!(
     WpViewporter,
     WpViewport,
     ExtIdleNotifierV1,
+    ExtDataControlManagerV1,
+    ZwpVirtualKeyboardManagerV1,
+    ZwpVirtualKeyboardV1,
     ZcosmicToplevelInfoV1,
     ZcosmicToplevelManagerV1,
     ZcosmicOverlapNotifyV1,

@@ -10,16 +10,19 @@ pub mod home;
 pub mod music;
 pub mod notifications;
 pub mod reminders;
+pub mod shelf;
 pub mod timer;
 pub mod usage;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use isle_core::clock::{self, Hours, Moment};
 use isle_core::edit::Edit;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
+use tiny_skia::Pixmap;
 
 use crate::apps::Looks;
 use crate::bus::{Body, Call};
@@ -36,6 +39,7 @@ pub enum Page {
     Notifications,
     Timer,
     Reminders,
+    Shelf,
     Calendar,
     Apps,
     Devices,
@@ -43,12 +47,13 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 9] = [
+    pub const ALL: [Page; 10] = [
         Page::Home,
         Page::Music,
         Page::Notifications,
         Page::Timer,
         Page::Reminders,
+        Page::Shelf,
         Page::Calendar,
         Page::Apps,
         Page::Devices,
@@ -63,6 +68,7 @@ impl Page {
             Page::Notifications => "notifications",
             Page::Timer => "timer",
             Page::Reminders => "todo",
+            Page::Shelf => "shelf",
             Page::Calendar => "calendar",
             Page::Apps => "apps",
             Page::Devices => "devices",
@@ -83,6 +89,7 @@ impl Page {
             Page::Notifications => "Notifications",
             Page::Timer => "Timer",
             Page::Reminders => "Reminders",
+            Page::Shelf => "Shelf",
             Page::Calendar => "Calendar",
             Page::Apps => "Apps",
             Page::Devices => "Devices",
@@ -105,6 +112,8 @@ impl Page {
             (Page::Reminders, true) => "tasks-fill",
             (Page::Calendar, false) => "calendar",
             (Page::Calendar, true) => "calendar-fill",
+            (Page::Shelf, false) => "shelf",
+            (Page::Shelf, true) => "shelf-fill",
             (Page::Apps, false) => "apps",
             (Page::Apps, true) => "apps-fill",
             (Page::Usage, false) => "gauge",
@@ -133,11 +142,22 @@ impl Page {
     }
 }
 
+/// The page called `name` in `--open`, and which part of the shelf.
+pub fn place(name: &str) -> Option<(Page, Option<shelf::Tab>)> {
+    match name {
+        "clipboard" => Some((Page::Shelf, Some(shelf::Tab::Clipboard))),
+        "files" => Some((Page::Shelf, Some(shelf::Tab::Files))),
+        _ => Some((Page::from_id(name)?, None)),
+    }
+}
+
 /// Where words are typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Field {
     Task,
     Event,
+    /// In the clipboard's history.
+    Search,
 }
 
 /// What a press asks for.
@@ -163,6 +183,20 @@ pub enum Action {
     Quiet(bool),
     Period(apps::Period),
     Plan(usize),
+    Tab(shelf::Tab),
+    /// Only copies of this kind.
+    Kind(Option<&'static str>),
+    /// This copy goes back on the clipboard.
+    Clip(u64),
+    /// It goes to the reminders, or onto the shelf.
+    ClipGive(u64),
+    ClearClips,
+    /// A file on the shelf: pressed it is copied, pulled away it is dragged out.
+    File(String),
+    SaveFile(String),
+    OpenFile(String),
+    /// The way in for a phone, or through the firewall, to the clipboard.
+    CopyLink,
 }
 
 pub fn call(interface: &'static str, method: &'static str, body: Body) -> Action {
@@ -194,6 +228,18 @@ pub struct Ui {
     pub period: apps::Period,
     /// Which AI plan is on show.
     pub plan: usize,
+    pub tab: shelf::Tab,
+    pub kind: Option<&'static str>,
+    pub search: Edit,
+    pub searching: bool,
+    /// The copies isled found the words searched for in.
+    pub found: Vec<u64>,
+    /// The card chosen by keyboard, and whether it is still to come into view.
+    pub chosen: Option<usize>,
+    pub follow: bool,
+    /// A file is being dragged over the island.
+    pub dropping: bool,
+    pub flash: Option<(shelf::Flash, Instant)>,
 }
 
 impl Default for Ui {
@@ -211,6 +257,15 @@ impl Default for Ui {
             quiet: false,
             period: apps::Period::Today,
             plan: 0,
+            tab: shelf::Tab::Clipboard,
+            kind: None,
+            search: Edit::new(TITLE_MOST),
+            searching: false,
+            found: Vec::new(),
+            chosen: None,
+            follow: false,
+            dropping: false,
+            flash: None,
         }
     }
 }
@@ -223,7 +278,13 @@ impl Ui {
         match field {
             Field::Task => &mut self.task,
             Field::Event => &mut self.event,
+            Field::Search => &mut self.search,
         }
+    }
+
+    /// Whether `flash` is being said.
+    pub fn flash(&self, flash: &shelf::Flash) -> bool {
+        self.flash.as_ref().is_some_and(|(said, _)| said == flash)
     }
 
     pub fn selected(&self, today: Date) -> Date {
@@ -257,6 +318,8 @@ pub struct Cx<'a> {
     pub kept: &'a [Kept],
     /// The timed apps' icons and colours.
     pub looks: &'a HashMap<String, Looks>,
+    /// What the shelf's files look like, by address; none while it is being found out.
+    pub previews: &'a HashMap<String, Option<Arc<Pixmap>>>,
 }
 
 /// The time of day at `ms` since 1970, as the user's clock has it.
@@ -341,6 +404,22 @@ pub fn pill(c: &mut Draw, words: &str, x: f32, cy: f32, main: bool, action: Acti
 
 /// A field to type in, its caret and what is selected while it has the keyboard, `hint` while it is empty.
 pub fn field(c: &mut Draw, cx: &mut Cx, which: Field, rect: Rect, hint: &str) {
+    field_plain(c, cx, which, rect, hint);
+    let some = !cx.ui.field(which).text().trim().is_empty();
+    round_button(
+        c,
+        "plus-symbolic",
+        rect.right() - 16.0,
+        rect.cy(),
+        12.0,
+        0.8,
+        some,
+        Action::Enter(which),
+    );
+}
+
+/// The same without a button.
+pub fn field_plain(c: &mut Draw, cx: &mut Cx, which: Field, rect: Rect, hint: &str) {
     let on = cx.ui.focus == Some(which);
     let lit = c.target(rect, Action::Type(which));
     c.fill(rect, 10.0, if lit || on { GREY } else { CARD }, 1.0);
@@ -391,17 +470,15 @@ pub fn field(c: &mut Draw, cx: &mut Cx, which: Field, rect: Rect, hint: &str) {
         );
     }
     c.clip = before;
-    let some = !text.trim().is_empty();
-    round_button(
-        c,
-        "plus-symbolic",
-        rect.right() - 16.0,
-        rect.cy(),
-        12.0,
-        0.8,
-        some,
-        Action::Enter(which),
-    );
+}
+
+/// A row of cards `long` px long scrolled sideways by `at` in `area`, fading out where it goes on.
+pub fn sideways(c: &mut Draw, area: Rect, at: f32, long: f32, cards: impl FnOnce(&mut Draw)) {
+    let view = Rect::new(area.x + c.shift.0, area.y + c.shift.1, area.w, area.h);
+    let before = c.clip.replace(view);
+    cards(c);
+    c.clip = before;
+    c.fade_sides(view, 14.0, at > 0.5, long - area.w - at > 0.5);
 }
 
 /// A list `tall` px long scrolled by `at` in `area`: drawn by `rows`, fading out where it goes on.
@@ -425,7 +502,8 @@ mod tests {
             assert!(crate::icons::svg(page.icon(false)).is_some());
         }
         assert_eq!(Page::from_id("reminders"), Some(Page::Reminders));
-        assert_eq!(Page::from_id("shelf"), None);
+        assert_eq!(Page::from_id("odd"), None);
+        assert_eq!(place("clipboard").unwrap().0, Page::Shelf);
     }
 
     #[test]

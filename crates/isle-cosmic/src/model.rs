@@ -214,6 +214,67 @@ pub struct AppTimes {
     pub month: Vec<AppTime>,
 }
 
+/// A copy in the history (`Clipboard1.Items`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Clip {
+    pub id: u64,
+    /// "text", "link", "image" or "files".
+    pub kind: String,
+    pub preview: String,
+    pub uris: Vec<String>,
+    pub image: Option<String>,
+    pub thumb: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub app_id: String,
+    pub at_ms: i64,
+    pub pinned: bool,
+}
+
+/// A file on the shelf (`Shelf1.Items`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Parked {
+    pub uri: String,
+    pub name: String,
+}
+
+/// A phone that asks to connect, or is in.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Phone {
+    pub id: String,
+    pub device: String,
+    pub address: String,
+    /// The four digits its page shows.
+    pub code: String,
+    pub here: bool,
+}
+
+/// Sharing the shelf with a phone (`Share1.State`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Share {
+    pub active: bool,
+    /// Why the last one ended.
+    pub ended: Option<String>,
+    pub session: u64,
+    pub network: String,
+    /// The command that lets phones through the firewall, where it may keep them out.
+    pub firewall: Option<String>,
+    pub asking: Vec<Phone>,
+    pub phones: Vec<Phone>,
+}
+
+/// The way in for a phone (`Share1.Code`): the address, and rows of 0 and 1.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Code {
+    pub url: String,
+    pub qr: Vec<String>,
+}
+
 /// All of it.
 #[derive(Debug, Clone, Default)]
 pub struct Model {
@@ -229,6 +290,10 @@ pub struct Model {
     pub system: System,
     pub usage: Usage,
     pub apps: AppTimes,
+    pub clips: Vec<Clip>,
+    pub shelf: Vec<Parked>,
+    pub share: Share,
+    pub code: Code,
 }
 
 impl Model {
@@ -244,6 +309,10 @@ impl Model {
             ("Calendar1", "Events") => read(json, &mut self.events),
             ("Reminders1", "Items") => read(json, &mut self.reminders),
             ("System1", "State") => read(json, &mut self.system),
+            ("Clipboard1", "Items") => read(json, &mut self.clips),
+            ("Shelf1", "Items") => read(json, &mut self.shelf),
+            ("Share1", "State") => read(json, &mut self.share),
+            ("Share1", "Code") => read(json, &mut self.code),
             ("Usage1", "Usage") => read(json, &mut self.usage),
             ("AppUsage1", "GetStats") => read(json, &mut self.apps),
             _ => false,

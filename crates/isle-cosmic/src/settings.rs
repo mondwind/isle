@@ -118,6 +118,10 @@ pub struct Settings {
     pub usage_warn: u32,
     pub usage_critical: u32,
     pub hidden_pages: Vec<String>,
+    /// Keeps what was copied, for the Shelf.
+    pub clipboard_history: bool,
+    /// The apps (by their desktop files) whose copies it leaves out.
+    pub clipboard_ignored_apps: Vec<String>,
     /// The pages with a card on Home.
     pub home_cards: Vec<String>,
 }
@@ -159,6 +163,8 @@ impl Default for Settings {
             usage_warn: 80,
             usage_critical: 95,
             hidden_pages: Vec::new(),
+            clipboard_history: true,
+            clipboard_ignored_apps: Vec::new(),
             home_cards: ["notifications", "timer", "reminders", "calendar"]
                 .map(String::from)
                 .to_vec(),

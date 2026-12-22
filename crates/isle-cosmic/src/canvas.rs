@@ -149,7 +149,7 @@ pub struct Art {
     glyphs: SwashCache,
     words: HashMap<WordsKey, Rc<Words>>,
     icons: HashMap<(&'static str, u32), Option<Rc<Pixmap>>>,
-    covers: HashMap<(PathBuf, u32), Option<Rc<Pixmap>>>,
+    covers: HashMap<(PathBuf, u32, u32), Option<Rc<Pixmap>>>,
     /// The last part drawn to (device pixels), as shapes need it: made only for one that crosses its edge.
     mask: Option<([i32; 4], Rc<Mask>)>,
 }
@@ -265,14 +265,19 @@ impl Art {
 
     /// The picture at `path`, cut to a square `side` device pixels wide; none for one that can't be read.
     fn cover(&mut self, path: &Path, side: u32) -> Option<Rc<Pixmap>> {
-        let key = (path.to_owned(), side);
+        self.photo(path, side, side)
+    }
+
+    /// The same, cut to `width` by `height`.
+    fn photo(&mut self, path: &Path, width: u32, height: u32) -> Option<Rc<Pixmap>> {
+        let key = (path.to_owned(), width, height);
         if let Some(cover) = self.covers.get(&key) {
             return cover.clone();
         }
         if self.covers.len() >= COVERS_KEPT {
             self.covers.clear();
         }
-        let cover = crate::pictures::square(path, side).map(Rc::new);
+        let cover = crate::pictures::filling(path, width, height).map(Rc::new);
         self.covers.insert(key, cover.clone());
         cover
     }
@@ -478,13 +483,39 @@ impl<A> Canvas<'_, A> {
         true
     }
 
-    /// `picture`, a square, in `rect`.
+    /// The picture at `path` filling `rect`, its corners `radius` round; whether there was one.
+    pub fn photo(&mut self, path: &Path, rect: Rect, radius: f32) -> bool {
+        let px = |length: f32| (length * self.scale).round().max(1.0) as u32;
+        let Some(photo) = self.art.photo(path, px(rect.w), px(rect.h)) else {
+            return false;
+        };
+        self.picture(&photo, rect, radius);
+        true
+    }
+
+    /// A round-cornered line around `rect`, half of it outside.
+    pub fn outline(&mut self, rect: Rect, radius: f32, line: f32, rgb: Rgb, alpha: f32) {
+        let Some(path) = rounded(rect, radius) else {
+            return;
+        };
+        let mask = self.held(&rect);
+        let stroke = tiny_skia::Stroke {
+            width: line,
+            ..tiny_skia::Stroke::default()
+        };
+        let (paint, at) = (self.paint(rgb, alpha), self.at());
+        self.layer
+            .stroke_path(&path, &paint, &stroke, at, mask.as_deref());
+    }
+
+    /// `picture`, of `rect`'s shape, in it.
     pub fn picture(&mut self, picture: &Pixmap, rect: Rect, radius: f32) {
         let rect = Rect {
             x: self.snap(rect.x),
             y: self.snap(rect.y),
             ..rect
         };
+        let mask = self.held(&rect);
         if let Some(path) = rounded(rect, radius) {
             let share = rect.w / picture.width() as f32;
             let paint = Paint {
@@ -500,7 +531,7 @@ impl<A> Canvas<'_, A> {
             };
             let at = self.at();
             self.layer
-                .fill_path(&path, &paint, FillRule::Winding, at, None);
+                .fill_path(&path, &paint, FillRule::Winding, at, mask.as_deref());
         }
     }
 
@@ -679,6 +710,37 @@ impl<A> Canvas<'_, A> {
             let row = y as usize * width;
             for px in &mut self.layer.data_mut()[(row + l as usize) * 4..(row + r as usize) * 4] {
                 *px = (u32::from(*px) * keep / 255) as u8;
+            }
+        }
+    }
+
+    /// The same towards its left and right edges.
+    pub fn fade_sides(&mut self, rect: Rect, by: f32, left: bool, right: bool) {
+        let width = self.layer.width() as usize;
+        let [l, t, r, b] = {
+            let before = self.clip.replace(rect);
+            let px = self.clip_px();
+            self.clip = before;
+            px
+        };
+        let by = by * self.scale;
+        for x in l..r {
+            let mut share = 1.0f32;
+            if left {
+                share = share.min((x - l) as f32 / by);
+            }
+            if right {
+                share = share.min((r - 1 - x) as f32 / by);
+            }
+            if share >= 1.0 {
+                continue;
+            }
+            let keep = (share * 255.0) as u32;
+            for y in t..b {
+                let at = (y as usize * width + x as usize) * 4;
+                for px in &mut self.layer.data_mut()[at..at + 4] {
+                    *px = (u32::from(*px) * keep / 255) as u8;
+                }
             }
         }
     }

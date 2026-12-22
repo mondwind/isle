@@ -5,6 +5,7 @@
 //! its picture. It knows nothing of Wayland: `window` hands it input and shows what it draws.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use isle_core::clock::{self, Moment};
@@ -20,8 +21,11 @@ use crate::alerts::{self, Alert, Kind, Moving};
 use crate::apps::{self, Looks, Timing};
 use crate::bus::{Body, Call, Said};
 use crate::canvas::{Art, Canvas, RED, Rect, Target, WHITE, figures, style};
-use crate::model::{Model, SystemEvent};
+use crate::clipboard::{History, Put};
+use crate::files;
+use crate::model::{Code, Model, Share, SystemEvent};
 use crate::notes::{self, Kept, Rank};
+use crate::pages::shelf::{Flash, Tab};
 use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
 use crate::settings::{CosmicClock, Notices, OpenOn, Settings, Shape};
 
@@ -36,6 +40,12 @@ const NOTCH_LEAST: f32 = 116.0;
 const PILL_LEAST: f32 = 88.0;
 const NOTCH_ALERT: Look = Look::new(alerts::HEIGHT, 18.0, 13.0, 0.0);
 const PILL_ALERT: Look = Look::new(alerts::HEIGHT, 25.0, 0.0, 8.0);
+/// Pressed twice within this long, a file opens.
+const TWICE: Duration = Duration::from_millis(400);
+/// A file pulled this far from where it was pressed (px) is dragged out.
+const PULL: f32 = 6.0;
+/// The shelf stays this long once files were dropped on it.
+const ADDED_FOR: Duration = Duration::from_millis(1600);
 /// How far fingers go for the next AI plan (px).
 const SWIPE: f32 = 60.0;
 const HEADER: f32 = 36.0;
@@ -142,6 +152,8 @@ pub enum Keyboard {
 pub enum Key {
     Escape,
     Enter,
+    Up,
+    Down,
     /// The next page, or the one before.
     Page(bool),
     /// The first page and on.
@@ -258,6 +270,22 @@ impl Springs {
     }
 }
 
+/// What the window is to do for the island.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Want {
+    /// Bring a window of the app that goes by one of these names to the front.
+    Raise(Vec<String>),
+    Put(Put),
+    /// Paste into the window in front, once it has the keyboard again.
+    Paste,
+    /// Find out what this file looks like.
+    Preview(String),
+    Save(String),
+    Open(String),
+    /// Drag this file out, from where the pointer is pressed.
+    Drag(String),
+}
+
 pub struct Island {
     pub model: Model,
     settings: Settings,
@@ -297,6 +325,8 @@ pub struct Island {
     disturb: fn(bool),
     /// The notifications that came, the newest last; COSMIC's service has them too.
     kept: Vec<Kept>,
+    /// The app in front, by its windows' name.
+    app: String,
     timing: Timing,
     looks: HashMap<String, Looks>,
     /// How far fingers went towards the next AI plan.
@@ -304,8 +334,18 @@ pub struct Island {
     /// What the open island's header takes (px).
     header: f32,
     calls: Vec<Call>,
-    /// The apps, by the names one may go by, whose window is to come to the front.
-    raises: Vec<Vec<String>>,
+    wants: Vec<Want>,
+    clips: History,
+    /// The copy asked for is pasted too.
+    pastes: bool,
+    /// The file on the shelf under a press, and where it was pressed; and whether it is on its way out.
+    pressing: Option<(String, (f32, f32))>,
+    dragging: bool,
+    /// The file pressed last, and when: pressed twice it opens.
+    clicked: Option<(String, Instant)>,
+    previews: HashMap<String, Option<Arc<Pixmap>>>,
+    /// Files a phone sent while the alert for them shows.
+    received: usize,
     chime: bool,
 }
 
@@ -408,12 +448,20 @@ impl Island {
                 }
             },
             kept: Vec::new(),
+            app: String::new(),
             timing: Timing::default(),
             looks: HashMap::new(),
             swiped: 0.0,
             header: 0.0,
             calls: Vec::new(),
-            raises: Vec::new(),
+            wants: Vec::new(),
+            clips: History::default(),
+            pastes: false,
+            pressing: None,
+            dragging: false,
+            clicked: None,
+            previews: HashMap::new(),
+            received: 0,
             chime: false,
         }
     }
@@ -483,8 +531,8 @@ impl Island {
     }
 
     /// Whether to play the chime now.
-    pub fn raises(&mut self) -> Vec<Vec<String>> {
-        std::mem::take(&mut self.raises)
+    pub fn wants(&mut self) -> Vec<Want> {
+        std::mem::take(&mut self.wants)
     }
 
     pub fn chimes(&mut self) -> bool {
@@ -527,6 +575,7 @@ impl Island {
             }
             Said::Property(interface, name, json) => {
                 let before = (name == "NowPlaying").then(|| self.model.playing.clone());
+                let share = self.model.share.clone();
                 self.model.take(&interface, &name, &json);
                 if let Some(before) = before {
                     self.new_song(&before, now);
@@ -534,6 +583,12 @@ impl Island {
                 match (interface.as_str(), name.as_str()) {
                     ("Pomodoro1", "State") => self.phase_over(now),
                     ("AppUsage1", "GetStats") => self.dress(),
+                    ("Clipboard1", "Items") => {
+                        self.dress();
+                        self.search();
+                    }
+                    ("Shelf1", "Items") => self.restock(),
+                    ("Share1", "State") => self.shared(&share, now),
                     _ => {}
                 }
             }
@@ -578,7 +633,81 @@ impl Island {
                     self.say(alert, now);
                 }
             }
-            Said::Toggle(page) => self.toggle(Page::from_id(&page), now),
+            Said::Copied(copied) => {
+                let app = if self.app.is_empty() {
+                    String::new()
+                } else {
+                    apps::known(&self.app).0
+                };
+                let shelf = Page::Shelf.id();
+                let keeps = self.settings.clipboard_history
+                    && !self.settings.hidden_pages.iter().any(|page| page == shelf)
+                    && !self.settings.clipboard_ignored_apps.contains(&app);
+                // A window without a desktop file has no name to keep.
+                let app = if app.starts_with("window:") {
+                    String::new()
+                } else {
+                    app
+                };
+                if keeps {
+                    let call = self.clips.take(copied, app, now.steady);
+                    self.calls.extend(call);
+                }
+            }
+            Said::Added(id) => self.clips.added(id),
+            Said::Text(text) => self.put(Put::Text(text), now),
+            Said::Found(words, ids) => {
+                if words == self.ui.search.text().trim() {
+                    self.ui.found = ids;
+                }
+            }
+            Said::Preview(uri, picture) => {
+                if let Some(preview) = self.previews.get_mut(&uri) {
+                    *preview = picture;
+                }
+            }
+            Said::Dropped(uris) => {
+                self.ui.dropping = false;
+                if !uris.is_empty() {
+                    self.call("Shelf1", "Add", Body::Files(uris));
+                    self.flash(Flash::Added, now);
+                }
+                if self.pointer.is_none() && !self.held {
+                    self.closes = Some(now.steady + ADDED_FOR);
+                }
+            }
+            Said::Received(name) => {
+                let shows = |shown: &Shown| matches!(shown.alert.kind, Kind::Received(_));
+                if !self.alert.as_ref().is_some_and(shows) {
+                    self.received = 0;
+                }
+                self.received += 1;
+                let sees = self.view() == View::Open && self.ui.page == Page::Shelf;
+                if sees {
+                    self.flash(Flash::Added, now);
+                } else {
+                    self.ui.tab = Tab::Files;
+                    self.say(alerts::of_received(name, self.received), now);
+                }
+            }
+            Said::Saved(done) => self.say(alerts::of_saved(done), now),
+            Said::Toggle(name) => match pages::place(&name) {
+                Some((page, tab)) => {
+                    if let Some(tab) = tab {
+                        // Another part of the shelf is another place.
+                        if self.view() == View::Open && self.ui.tab != tab {
+                            self.close(now);
+                        }
+                        self.ui.tab = tab;
+                    }
+                    self.toggle(Some(page), now);
+                    if tab == Some(Tab::Clipboard) && self.view() == View::Open {
+                        self.act(Action::Type(Field::Search), now);
+                        self.ui.chosen = Some(0);
+                    }
+                }
+                None => self.toggle(None, now),
+            },
         }
         self.tick(now);
     }
@@ -586,18 +715,178 @@ impl Island {
     /// The timed apps' icons, each looked for once.
     fn dress(&mut self) {
         let times = &self.model.apps;
-        for app in times.today.iter().chain(&times.week).chain(&times.month) {
-            if !self.looks.contains_key(&app.id) {
-                self.looks.insert(app.id.clone(), apps::looks(&app.id));
+        let timed = times.today.iter().chain(&times.week).chain(&times.month);
+        let copied = self.model.clips.iter().map(|clip| &clip.app_id);
+        for id in timed.map(|app| &app.id).chain(copied) {
+            if !id.is_empty() && !self.looks.contains_key(id) {
+                self.looks.insert(id.clone(), apps::looks(id));
             }
         }
+    }
+
+    /// The shelf's files changed: what new ones look like is found out.
+    fn restock(&mut self) {
+        let shelf = &self.model.shelf;
+        self.previews
+            .retain(|uri, _| shelf.iter().any(|item| item.uri == *uri));
+        for item in shelf {
+            if !self.previews.contains_key(&item.uri) {
+                self.previews.insert(item.uri.clone(), None);
+                self.wants.push(Want::Preview(item.uri.clone()));
+            }
+        }
+    }
+
+    /// Sharing began, went on or ended.
+    fn shared(&mut self, before: &Share, now: &Now) {
+        let share = self.model.share.clone();
+        for ask in &before.asking {
+            if share.asking.iter().all(|other| other.id != ask.id) {
+                self.take_back(&Kind::Phone(ask.id.clone()), now);
+            }
+        }
+        if share.active && (share.session != before.session || !before.active) {
+            self.call("Share1", "Code", Body::None);
+        }
+        if !share.active {
+            self.model.code = Code::default();
+            if self.ui.tab == Tab::Phone {
+                self.ui.tab = Tab::Files;
+            }
+            if before.active && share.ended.as_deref() == Some("network") {
+                self.say(alerts::of_network_gone(), now);
+            }
+        } else if !before.active && self.view() == View::Open && self.ui.page == Page::Shelf {
+            self.ui.tab = Tab::Phone;
+        }
+        // Where the rows are on show they say it.
+        let sees =
+            self.view() == View::Open && self.ui.page == Page::Shelf && self.ui.tab == Tab::Phone;
+        for ask in &share.asking {
+            if !sees && before.asking.iter().all(|other| other.id != ask.id) {
+                self.say(alerts::of_phone(ask), now);
+            }
+        }
+    }
+
+    fn flash(&mut self, flash: Flash, now: &Now) {
+        self.ui.flash = Some((flash, now.steady));
+    }
+
+    // Copying and pasting.
+
+    /// `put` goes on the clipboard, and into the window in front where that was asked for.
+    fn put(&mut self, put: Put, now: &Now) {
+        self.wants.push(Want::Put(put));
+        if std::mem::take(&mut self.pastes) {
+            self.close(now);
+            self.wants.push(Want::Paste);
+        }
+    }
+
+    fn clip(&mut self, id: u64, now: &Now) {
+        let Some(clip) = self.model.clips.iter().find(|clip| clip.id == id) else {
+            return;
+        };
+        match clip.kind.as_str() {
+            "files" => self.put(Put::Files(clip.uris.clone()), now),
+            "image" => {
+                if let Some(path) = clip.image.clone() {
+                    self.put(Put::Image(path.into()), now);
+                }
+            }
+            _ => self.call("Clipboard1", "GetText", Body::Id(id)),
+        }
+        self.flash(Flash::Clip(id), now);
+    }
+
+    /// Text to the reminders; files and pictures onto the shelf.
+    fn give(&mut self, id: u64, now: &Now) {
+        let Some(clip) = self.model.clips.iter().find(|clip| clip.id == id) else {
+            return;
+        };
+        let uris = match clip.kind.as_str() {
+            "files" => clip.uris.clone(),
+            "image" => {
+                let image = clip.image.iter();
+                image.map(|path| files::uri(path.as_ref())).collect()
+            }
+            _ => {
+                let words: String = clip
+                    .preview
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.call("Todo1", "Add", Body::Text(words));
+                return self.pick(Page::Reminders, now);
+            }
+        };
+        self.call("Shelf1", "Add", Body::Files(uris));
+        self.ui.tab = Tab::Files;
+        self.flash(Flash::Added, now);
+    }
+
+    /// A file on the shelf was pressed and let go.
+    fn file(&mut self, uri: String, now: &Now) {
+        let twice = self.clicked.take().is_some_and(|(before, at)| {
+            before == uri && now.steady.saturating_duration_since(at) < TWICE
+        });
+        if twice {
+            self.wants.push(Want::Open(uri));
+            return self.close(now);
+        }
+        // A picture as itself, so that a chat takes it for one.
+        let put = match files::path(&uri).filter(|_| files::is_picture(&uri)) {
+            Some(path) => Put::Image(path),
+            None => Put::Files(vec![uri.clone()]),
+        };
+        self.put(put, now);
+        self.flash(Flash::File(uri.clone()), now);
+        self.clicked = Some((uri, now.steady));
+    }
+
+    // Files dragged in and out.
+
+    /// Files are dragged over the island, or off it again; whether it takes them.
+    pub fn drag(&mut self, over: bool, now: &Now) -> bool {
+        if self.dragging {
+            return false;
+        }
+        if over {
+            if !Page::shown(&self.settings, &self.model).contains(&Page::Shelf) {
+                return false;
+            }
+            self.ui.tab = Tab::Files;
+            self.ui.dropping = true;
+            self.closes = None;
+            match self.view() {
+                View::Open => self.pick(Page::Shelf, now),
+                _ => self.open(Some(Page::Shelf), false, now),
+            }
+        } else if std::mem::take(&mut self.ui.dropping) && self.view() == View::Open && !self.held {
+            self.closes = Some(now.steady + CLOSE_AFTER);
+        }
+        self.model.shelf.len() < pages::shelf::FILES
+    }
+
+    /// The file on its way out is where it was to go, or nowhere.
+    pub fn dragged(&mut self, now: &Now) {
+        self.dragging = false;
+        if self.view() == View::Open && !self.held && self.pointer.is_none() {
+            self.closes = Some(now.steady + CLOSE_AFTER);
+        }
+    }
+
+    /// What the file looks like that is being dragged out.
+    pub fn preview(&self, uri: &str) -> Option<Arc<Pixmap>> {
+        self.previews.get(uri).cloned().flatten()
     }
 
     /// The app in front, by its windows' name.
     pub fn front(&mut self, app: Option<&str>, now: &Now) {
         let front = app.map(|id| {
-            let name = apps::find(id).map_or_else(|| id.to_owned(), |app| app.name);
-            (id.to_owned(), name)
+            self.app = id.to_owned();
+            apps::known(id)
         });
         self.timing.front(front, now.steady, now.ms());
     }
@@ -867,7 +1156,15 @@ impl Island {
         self.closes = None;
         self.opens = None;
         self.seeking = None;
+        self.pressing = None;
         self.ui.focus = None;
+        self.ui.search.clear();
+        self.ui.found.clear();
+        self.ui.searching = false;
+        self.ui.kind = None;
+        self.ui.chosen = None;
+        self.ui.dropping = false;
+        self.ui.scroll.remove(&Page::Shelf);
         self.view = View::Closed;
         self.watch();
         self.next_alert(now);
@@ -909,6 +1206,7 @@ impl Island {
                 self.call("AppUsage1", "GetStats", Body::None);
             }
             Page::Usage => self.call("Usage1", "Refresh", Body::None),
+            Page::Shelf => self.call("Shelf1", "Refresh", Body::None),
             _ => {}
         }
     }
@@ -962,6 +1260,13 @@ impl Island {
                 self.closes = Some(now.steady + CLOSE_AFTER);
             }
             self.resume_alert(now);
+        }
+        if let (Some((uri, from)), Some(at)) = (&self.pressing, at)
+            && (at.0 - from.0).hypot(at.1 - from.1) > PULL
+        {
+            self.wants.push(Want::Drag(uri.clone()));
+            self.pressing = None;
+            self.dragging = true;
         }
         if let (Some(track), Some((x, _))) = (self.seeking, at) {
             self.seek(track, x);
@@ -1030,6 +1335,9 @@ impl Island {
     }
 
     pub fn release(&mut self, now: &Now) {
+        if let Some((uri, _)) = self.pressing.take() {
+            self.file(uri, now);
+        }
         if self.seeking.take().is_some() {
             let to = self.model.playing.position_us;
             self.call("Media1", "SetPosition", Body::Number(to));
@@ -1119,6 +1427,7 @@ impl Island {
             Action::Type(field) => {
                 self.ui.focus = Some(field);
                 self.ui.field(field).end(false);
+                self.ui.searching |= field == Field::Search;
             }
             Action::Enter(field) => self.enter(field, now),
             Action::Day(day) => {
@@ -1136,7 +1445,8 @@ impl Island {
             }
             Action::OpenNote(id) => {
                 let kept = self.kept.iter().find(|kept| kept.note.id == id);
-                self.raises.extend(kept.map(|kept| kept.note.apps.clone()));
+                self.wants
+                    .extend(kept.map(|kept| Want::Raise(kept.note.apps.clone())));
                 self.dismiss(id);
                 self.close(now);
             }
@@ -1154,6 +1464,44 @@ impl Island {
                 self.ui.scroll.remove(&Page::Apps);
             }
             Action::Plan(index) => self.ui.plan = index,
+            Action::Tab(tab) => {
+                self.ui.tab = tab;
+                self.ui.focus = None;
+                self.arrive(now);
+            }
+            Action::Kind(kind) => {
+                self.ui.kind = kind;
+                self.ui.scroll.remove(&Page::Shelf);
+            }
+            Action::Clip(id) => {
+                self.pastes = false;
+                self.clip(id, now);
+            }
+            Action::ClipGive(id) => self.give(id, now),
+            Action::ClearClips => {
+                if self.ui.flash(&Flash::Sure) {
+                    self.ui.flash = None;
+                    self.call("Clipboard1", "Clear", Body::None);
+                } else {
+                    self.flash(Flash::Sure, now);
+                }
+            }
+            Action::File(uri) => {
+                self.pressing = self.pointer.map(|at| (uri, at));
+            }
+            Action::SaveFile(uri) => self.wants.push(Want::Save(uri)),
+            Action::OpenFile(uri) => {
+                self.wants.push(Want::Open(uri));
+                if self.view() == View::Alert {
+                    self.alert_over(now);
+                }
+            }
+            Action::CopyLink => {
+                let fix = self.model.share.firewall.clone();
+                let words = fix.unwrap_or_else(|| self.model.code.url.clone());
+                self.wants.push(Want::Put(Put::Text(words)));
+                self.flash(Flash::Link, now);
+            }
         }
     }
 
@@ -1161,6 +1509,42 @@ impl Island {
     fn dismiss(&mut self, id: u32) {
         self.kept.retain(|kept| kept.note.id != id);
         self.call(notes::SERVICE, "CloseNotification", Body::Note(id));
+    }
+
+    /// isled looks for the words in the copies' whole text.
+    fn search(&mut self) {
+        let words = self.ui.search.text().trim().to_owned();
+        if words.is_empty() {
+            self.ui.found.clear();
+        } else {
+            self.call("Clipboard1", "Search", Body::Text(words));
+        }
+    }
+
+    /// The card chosen is `by` further on.
+    fn choose(&mut self, by: isize, now: &Now) {
+        let last = with_cx(self, now, |_, cx| pages::shelf::clips(cx).len());
+        let last = last.saturating_sub(1);
+        let at = match self.ui.chosen {
+            Some(at) => at.min(last).saturating_add_signed(by).min(last),
+            None => 0,
+        };
+        self.ui.chosen = Some(at);
+        self.ui.follow = true;
+    }
+
+    /// The chosen copy goes into the window in front.
+    fn paste(&mut self, now: &Now) {
+        let at = self.ui.chosen.unwrap_or(0);
+        let id = with_cx(self, now, |_, cx| {
+            let all = pages::shelf::clips(cx);
+            all.get(at.min(all.len().saturating_sub(1)))
+                .map(|clip| clip.id)
+        });
+        if let Some(id) = id {
+            self.pastes = true;
+            self.clip(id, now);
+        }
     }
 
     /// What was typed is kept.
@@ -1175,6 +1559,7 @@ impl Island {
                 let day = self.ui.selected(now.wall.date()).to_string();
                 self.call("Calendar1", "Add", Body::Texts(day, text));
             }
+            Field::Search => return,
         }
         self.ui.field(field).clear();
         // The new one is at the end.
@@ -1208,6 +1593,22 @@ impl Island {
                 }
                 return;
             }
+            (_, focus)
+                if self.ui.page == Page::Shelf
+                    && self.ui.tab == Tab::Clipboard
+                    && focus.is_none_or(|field| field == Field::Search)
+                    && matches!(
+                        key,
+                        Key::Left { .. } | Key::Right { .. } | Key::Up | Key::Down | Key::Enter
+                    ) =>
+            {
+                return match key {
+                    Key::Enter => self.paste(now),
+                    Key::Left { .. } | Key::Up => self.choose(-1, now),
+                    _ => self.choose(1, now),
+                };
+            }
+            (Key::Escape, Some(Field::Search)) if self.held => return self.close(now),
             (Key::Escape, Some(_)) => {
                 self.ui.focus = None;
                 return;
@@ -1240,6 +1641,11 @@ impl Island {
             }
             _ => {}
         }
+        if field == Field::Search {
+            self.ui.scroll.remove(&Page::Shelf);
+            self.ui.chosen = self.ui.chosen.and(Some(0));
+            self.search();
+        }
     }
 
     /// A key while nothing is typed: Space plays or starts, a letter begins a new line where the page has a field.
@@ -1247,6 +1653,7 @@ impl Island {
         let field = match self.ui.page {
             Page::Reminders => Some(Field::Task),
             Page::Calendar => Some(Field::Event),
+            Page::Shelf if self.ui.tab == Tab::Clipboard => Some(Field::Search),
             _ => None,
         };
         match (key, field) {
@@ -1265,6 +1672,10 @@ impl Island {
             (Key::Typed(text), Some(field)) if !text.trim().is_empty() => {
                 self.ui.focus = Some(field);
                 self.ui.field(field).insert(&text);
+                if field == Field::Search {
+                    self.ui.searching = true;
+                    self.search();
+                }
             }
             _ => {}
         }
@@ -1296,7 +1707,7 @@ impl Island {
             self.closes = None;
             // Not while something is being written.
             let writes = self.focused && self.ui.focus.is_some();
-            if !writes && self.pointer.is_none() {
+            if !writes && self.pointer.is_none() && !self.dragging && !self.ui.dropping {
                 self.close(now);
             }
         }
@@ -1311,6 +1722,14 @@ impl Island {
         self.ui
             .ticked
             .retain(|_, at| now.steady.saturating_duration_since(*at) < reminders::LINGER);
+        if self
+            .ui
+            .flash
+            .as_ref()
+            .is_some_and(|(flash, at)| *at + lasts(flash) <= now.steady)
+        {
+            self.ui.flash = None;
+        }
         self.remind(now);
         let times = self.settings.app_usage && self.model.service;
         self.timing.set(times, now.steady, now.ms());
@@ -1372,6 +1791,9 @@ impl Island {
         }
         if let Some(until) = self.alert.as_ref().and_then(|shown| shown.until) {
             by(until);
+        }
+        if let Some((flash, at)) = &self.ui.flash {
+            by(*at + lasts(flash));
         }
         for ticked in self.ui.ticked.values() {
             by(*ticked + reminders::LINGER);
@@ -1823,6 +2245,7 @@ impl Island {
                 Page::Notifications => pages::notifications::draw(c, cx, area),
                 Page::Apps => pages::apps::draw(c, cx, area),
                 Page::Usage => pages::usage::draw(c, cx, area),
+                Page::Shelf => pages::shelf::draw(c, cx, area),
             }
         });
     }
@@ -1861,6 +2284,15 @@ impl Island {
     }
 }
 
+/// How long what was done is said.
+fn lasts(flash: &Flash) -> Duration {
+    match flash {
+        Flash::Sure => Duration::from_secs(3),
+        Flash::Added => ADDED_FOR,
+        _ => Duration::from_millis(900),
+    }
+}
+
 /// Runs `f` with what the pages draw from.
 fn with_cx<R>(island: &mut Island, now: &Now, f: impl FnOnce(Instant, &mut Cx) -> R) -> R {
     let hours = island.settings.hours(island.cosmic);
@@ -1877,6 +2309,7 @@ fn with_cx<R>(island: &mut Island, now: &Now, f: impl FnOnce(Instant, &mut Cx) -
         tz: now.wall.time_zone(),
         kept: &island.kept,
         looks: &island.looks,
+        previews: &island.previews,
     };
     f(now.steady, &mut cx)
 }
@@ -2211,6 +2644,7 @@ mod tests {
             Page::Notifications,
             Page::Timer,
             Page::Reminders,
+            Page::Shelf,
             Page::Calendar,
             Page::Apps,
             Page::Devices,
@@ -2257,6 +2691,7 @@ mod tests {
         // Esc stops the typing first, then closes.
         island.key(Key::Escape, &at(ms));
         assert_eq!(island.view(), View::Open);
+        island.key(Key::Page(true), &at(ms));
         island.key(Key::Page(true), &at(ms));
         assert_eq!(island.page(), Page::Calendar);
         let ms = settle(&mut island, ms, "calendar-keyboard");
@@ -2441,6 +2876,163 @@ mod tests {
         assert_eq!(island.view(), View::Closed);
     }
 
+    fn shelf() -> OnDisplay {
+        let mut island = island(Settings::default());
+        let ms = at(0).ms();
+        let clips = format!(
+            r#"[{{"id":5,"kind":"text","preview":"The good bread is at the corner shop until six","at_ms":{ms}}},
+            {{"id":4,"kind":"link","preview":"https://en.wikipedia.org/wiki/Isle_of_Skye","at_ms":{}}},
+            {{"id":3,"kind":"files","preview":"Plan.pdf\nNotes.md","uris":["file:///a/Plan.pdf","file:///a/Notes.md"],"at_ms":{}}},
+            {{"id":2,"kind":"image","preview":"","image":"/a/b.png","width":1920,"height":1080,"at_ms":{}}},
+            {{"id":1,"kind":"text","preview":"fn main() {{\n    go();\n}}","pinned":true,"at_ms":{}}}]"#,
+            ms - 120_000,
+            ms - 900_000,
+            ms - 7_200_000,
+            ms - 90_000_000
+        );
+        told(&mut island, "Clipboard1", "Items", clips, &at(0));
+        let files = r#"[{"uri":"file:///a/Photo.jpg","name":"Photo.jpg"},
+            {"uri":"file:///a/r.pdf","name":"Quarterly report for 2026.pdf"}]"#;
+        told(&mut island, "Shelf1", "Items", files.into(), &at(0));
+        island.calls();
+        island
+    }
+
+    #[test]
+    fn a_copy_is_found_and_pasted_from_the_keyboard() {
+        let mut island = shelf();
+        assert_eq!(island.wants().len(), 2, "each file's look is asked for");
+        island.hear(Said::Toggle("clipboard".into()), &at(0));
+        assert_eq!(island.keyboard(), Keyboard::Now);
+        island.focus(true, &at(0));
+        let ms = settle(&mut island, 0, "clipboard");
+        for letter in ["b", "r"] {
+            island.key(Key::Typed(letter.into()), &at(ms));
+        }
+        let search = island.calls().pop().unwrap();
+        assert!(matches!(&search.body, Body::Text(words) if words == "br"));
+        // One that holds it further on than its card shows.
+        island.hear(Said::Found("br".into(), vec![1]), &at(ms));
+        let ms = settle(&mut island, ms, "clipboard-search");
+        let right = Key::Right {
+            word: false,
+            extend: false,
+        };
+        // The pinned one is first.
+        island.key(right, &at(ms));
+        island.key(Key::Enter, &at(ms));
+        let get = island.calls().pop().unwrap();
+        assert!(get.method == "GetText" && matches!(get.body, Body::Id(5)));
+        assert_eq!(island.view(), View::Open);
+        island.hear(Said::Text("Bread".into()), &at(ms));
+        assert_eq!(island.view(), View::Closed);
+        assert_eq!(
+            island.wants(),
+            [Want::Put(Put::Text("Bread".into())), Want::Paste]
+        );
+    }
+
+    #[test]
+    fn a_card_copies_and_clearing_asks_once_more() {
+        let mut island = shelf();
+        island.wants();
+        island.hear(Said::Toggle("shelf".into()), &at(0));
+        let ms = settle(&mut island, 0, "shelf");
+        press(&mut island, |a| *a == Action::Clip(3), &at(ms));
+        let uris = ["file:///a/Plan.pdf", "file:///a/Notes.md"].map(String::from);
+        assert_eq!(island.wants(), [Want::Put(Put::Files(uris.to_vec()))]);
+        assert_eq!(island.view(), View::Open);
+        settle(&mut island, ms, "clipboard-copied");
+        press(&mut island, |a| *a == Action::ClearClips, &at(ms));
+        assert!(island.calls().iter().all(|call| call.method != "Clear"));
+        settle(&mut island, ms, "clipboard-sure");
+        press(&mut island, |a| *a == Action::ClearClips, &at(ms));
+        assert!(island.calls().iter().any(|call| call.method == "Clear"));
+    }
+
+    #[test]
+    fn files_are_dragged_in_and_out() {
+        let mut island = shelf();
+        island.wants();
+        assert!(island.drag(true, &at(0)));
+        assert_eq!((island.view(), island.page()), (View::Open, Page::Shelf));
+        let ms = settle(&mut island, 0, "files-drop");
+        island.hear(Said::Dropped(vec!["file:///a/c".into()]), &at(ms));
+        let add = island.calls().pop().unwrap();
+        assert!((add.interface, add.method) == ("Shelf1", "Add"));
+        settle(&mut island, ms, "files-added");
+        // Nobody stays: it closes again.
+        island.tick(&at(ms + 2000));
+        assert_eq!(island.view(), View::Closed);
+
+        island.hear(Said::Toggle("files".into()), &at(ms + 3000));
+        let ms = settle(&mut island, ms + 3000, "files");
+        let photo = Action::File("file:///a/Photo.jpg".into());
+        let spot = island.targets.iter().find(|t| t.action == photo).unwrap();
+        let (x, y) = (spot.rect.cx(), spot.rect.cy());
+        // Pressed it is copied, as the picture it is; pulled away it is dragged out, and the island stays.
+        press(&mut island, |a| *a == photo, &at(ms));
+        let picture = Want::Put(Put::Image("/a/Photo.jpg".into()));
+        assert_eq!(island.wants(), [picture]);
+        island.point(Some((x, y)), &at(ms + 1000));
+        island.press(Button::Left, &at(ms + 1000));
+        island.point(Some((x + 20.0, y)), &at(ms + 1100));
+        assert_eq!(island.wants(), [Want::Drag("file:///a/Photo.jpg".into())]);
+        assert!(!island.drag(true, &at(ms + 1200)), "not onto itself");
+        island.release(&at(ms + 1300));
+        assert!(island.wants().is_empty());
+        island.dragged(&at(ms + 1400));
+        // Twice, it opens.
+        for ms in [ms + 5000, ms + 5200] {
+            press(&mut island, |a| *a == photo, &at(ms));
+        }
+        assert_eq!(
+            island.wants().pop(),
+            Some(Want::Open("file:///a/Photo.jpg".into()))
+        );
+    }
+
+    #[test]
+    fn a_phone_is_shown_the_code_and_let_in() {
+        let mut island = shelf();
+        island.hear(Said::Toggle("files".into()), &at(0));
+        let ms = settle(&mut island, 0, "files-again");
+        let on = r#"{"active":true,"session":1,"network":"home","asking":[],"phones":[]}"#;
+        told(&mut island, "Share1", "State", on.into(), &at(ms));
+        assert!(island.calls().iter().any(|call| call.method == "Code"));
+        let rows: Vec<String> = (0..29)
+            .map(|y| {
+                (0..29)
+                    .map(|x| if (x * y + x) % 3 == 0 { '1' } else { '0' })
+                    .collect()
+            })
+            .collect();
+        let code = serde_json::json!({"url": "http://10.0.0.2:47830/abc", "qr": rows});
+        told(&mut island, "Share1", "Code", code.to_string(), &at(ms));
+        let ms = settle(&mut island, ms, "phone");
+        press(&mut island, |a| *a == Action::CopyLink, &at(ms));
+        let link = Put::Text("http://10.0.0.2:47830/abc".into());
+        assert_eq!(island.wants().pop(), Some(Want::Put(link)));
+        island.close(&at(ms));
+        let ms = settle(&mut island, ms, "closed-sharing");
+        let asks = r#"{"active":true,"session":1,"network":"unknown","asking":[
+            {"id":"p","device":"iPhone · Safari","address":"10.0.0.7","code":"4821"}],
+            "phones":[{"id":"q","device":"Android phone · Chrome","address":"10.0.0.9","here":false}]}"#;
+        told(&mut island, "Share1", "State", asks.into(), &at(ms));
+        assert_eq!(title(&island), Some("Allow iPhone · Safari?"));
+        let ms = settle(&mut island, ms, "alert-phone");
+        let allow = pages::call("Share1", "Answer", Body::TextFlag("p".into(), true));
+        press(&mut island, |a| *a == allow, &at(ms));
+        assert_eq!(island.view(), View::Closed);
+        assert_eq!(island.calls().last().unwrap().method, "Answer");
+        island.ui.tab = Tab::Phone;
+        island.hear(Said::Toggle("shelf".into()), &at(ms));
+        let ms = settle(&mut island, ms, "phone-asks");
+        let off = r#"{"active":false,"ended":"stopped"}"#;
+        told(&mut island, "Share1", "State", off.into(), &at(ms));
+        assert_eq!(island.ui.tab, Tab::Files);
+    }
+
     #[test]
     fn a_notification_opens_its_app_and_goes_from_cosmic_s_list() {
         let mut island = island(Settings::default());
@@ -2465,7 +3057,8 @@ mod tests {
         // Pressed as it shows.
         island.point(Some((WIDTH / 2.0, 20.0)), &at(1000));
         island.press(Button::Left, &at(1000));
-        assert_eq!(island.raises(), [["org.gnome.Fractal"]]);
+        let raise = Want::Raise(vec!["org.gnome.Fractal".into()]);
+        assert_eq!(island.wants(), std::slice::from_ref(&raise));
         assert_eq!(ids(&mut island), [1]);
         assert_eq!((island.view(), island.kept.len()), (View::Closed, 3));
         // And in the list.
@@ -2473,7 +3066,7 @@ mod tests {
         island.hear(Said::Toggle("notifications".into()), &at(2000));
         let ms = settle(&mut island, 2000, "notifications-same");
         press(&mut island, |a| *a == Action::OpenNote(2), &at(ms));
-        assert_eq!(island.raises().len(), 1);
+        assert_eq!(island.wants(), [raise]);
         assert_eq!(ids(&mut island), [2]);
         island.hear(Said::NoteGone(3), &at(ms));
         assert_eq!(island.kept.len(), 1);

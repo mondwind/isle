@@ -35,7 +35,7 @@ fn least(page: Page) -> f32 {
 pub fn cards(settings: &Settings, model: &Model) -> Vec<Page> {
     let mut pages = Page::shown(settings, model);
     pages.retain(|page| {
-        *page != Page::Home
+        !matches!(page, Page::Home | Page::Shelf)
             && (settings.home_cards.iter()).any(|name| Page::from_id(name) == Some(*page))
             && (*page != Page::Music || model.playing.available)
     });
@@ -103,7 +103,7 @@ pub fn draw(c: &mut Draw, cx: &mut Cx, area: Rect) {
                 Page::Apps => used(c, cx, body),
                 Page::Devices => devices(c, cx, body),
                 Page::Usage => limits(c, cx, body),
-                Page::Home | Page::Calendar => {}
+                Page::Home | Page::Calendar | Page::Shelf => {}
             }
         }
     }
