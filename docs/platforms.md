@@ -1,22 +1,23 @@
 # Isle on each system
 
 How Isle is laid out for the systems it runs on, how a release is made for them, and how each finds its updates.
-GNOME is the first; Windows is the second; KDE comes after, and takes its place here without anything above
-it moving.
+GNOME is the first; Windows is the second; COSMIC has its first pages; KDE comes after, and takes its place here
+without anything above it moving.
 
 ## The parts
 
 | Folder | What it is | Runs on |
 |---|---|---|
 | `crates/isle-core` | The rules every system shares: timers, reminders, lyrics' timing, calendars, which release is newest. No D-Bus, no window, no network. | All |
-| `crates/isle-daemon` | `isled`, the Linux service: music (MPRIS), AI usage, the assistant, the shelf, phone sharing, on D-Bus. | Linux (GNOME, later KDE) |
+| `crates/isle-daemon` | `isled`, the Linux service: music (MPRIS), AI usage, the assistant, the shelf, phone sharing, on D-Bus. | Linux (GNOME, COSMIC, later KDE) |
 | `crates/isle-shelf`, `crates/isle-whisper` | The Shelf's drag-and-drop window (GTK), and speech recognition (whisper.cpp) for the assistant. | Linux |
 | `crates/isle-assistant` | The assistant's rules both systems run: what the AIs answer and how it is read, who they are, Claude Code's arguments. | All |
 | `gnome-extension/` | The island on GNOME Shell (GJS). Talks to `isled` on D-Bus. | GNOME 46 to 51 |
 | `crates/isle-windows` | Isle for Windows: the island, drawn by Windows' own compositor, and its work, in one program. Its platform-free parts (the island's shape, springs, sizes, look, clock, settings) build and are tested on Linux too. | Windows 10 (2004+), 11 |
+| `crates/isle-cosmic` | The island on COSMIC: a layer-shell window over the panel, drawn on the processor. Talks to the same `isled` as GNOME, and takes its shape, springs, motion and rules from `isle-core`. | COSMIC 1 |
 | `kde/` (later) | The island on KDE Plasma. It will talk to the same `isled` as GNOME. | KDE Plasma |
 
-What a system shows is its own (GNOME's extension, Windows' program, KDE's later); what it knows comes from
+What a system shows is its own (GNOME's extension, Windows' program, COSMIC's window, KDE's later); what it knows comes from
 `isle-core`, and on Linux from `isled`. A rule that more than one system needs moves into `isle-core`, tested there
 once.
 
@@ -25,7 +26,8 @@ once.
 The island is GNOME's, on every system: the same sizes and springs (`gnome-extension/src/controller.js`,
 `spring.js`), the same look (`theme.js`) and icons (`gnome-extension/icons`). On Windows these are read from the
 same files where they can be (icons) and copied, with the file and the name they come from, where they can't
-(sizes, springs, colours: `crates/isle-windows/src/layout.rs`, `spring.rs`, `look.rs`). What is each system's own
+(sizes, colours: `crates/isle-windows/src/layout.rs`, `look.rs`). The springs, the outline, the clock and the
+timer's words are in `isle-core`, which Windows and COSMIC draw from. What is each system's own
 follows that system, so Isle is at home on it and not a copy set down there:
 
 - **Type.** GNOME's island is set in Inter (`data/fonts`), which Isle brings. Windows' is set in Windows 11's own
@@ -325,3 +327,32 @@ allows less, Isle does the nearest honest thing and says so in Settings:
   assistant again.
 - Settings that are GNOME's alone (GNOME's own top bar and dock, Super+V) are not there; Isle's top bar on
   Windows is drawn in its own strip (above).
+
+## COSMIC
+
+The island on COSMIC is a program of its own, `isle-cosmic`, started with COSMIC's session (`data/isle-cosmic.service`);
+nothing of COSMIC's is changed. `scripts/install-cosmic.sh` builds and installs it with `isled`, and
+`DESTDIR=… scripts/install-cosmic.sh --system` stages both for a package or an image.
+
+- **What it has.** The closed island (clock, cover and bars, timer), Home, Music with lyrics, Timer, Reminders, Calendar
+  (Isle's own events) and Devices; alerts for power, a low battery, a lost network, Bluetooth, a new song, the timer,
+  reminders and events; the notch and the pill, in black.
+- **What it hasn't yet.** Notifications, volume and brightness, calls, the Shelf and the clipboard, phone sharing, app
+  usage, AI usage, agents and the assistant, Glass, a settings window, more than one display, and input methods. Those
+  `isled` answers GNOME Shell alone (see [dbus-api.md](dbus-api.md)) need it to know the island on COSMIC first.
+- **Its window.** One layer-shell surface the size of the open island, see-through round it and never resized, so
+  nothing is laid out while the island moves; only the island takes the pointer. It is on the `top` layer: over the
+  panel, under a fullscreen app. Of two surfaces on a layer the later is on top, so when a panel comes after the island
+  (COSMIC tells with `zcosmic_overlap_notify_v1`) the island makes its surface anew.
+- **The keyboard.** The app in front keeps it until a field is clicked, or the island is opened with
+  `isle-cosmic --open [page]`, for a custom shortcut in COSMIC Settings. Opened so it stays until Esc, the shortcut
+  again, or a click elsewhere.
+- **The clock** is written as COSMIC's own is set (Settings → Time & Language), and the week starts on its day. COSMIC's
+  clock applet is in the middle of the panel, under the island: take it out of the panel's applets.
+- **Settings** are GNOME's by the same names, in `~/.config/isle/cosmic.json`, read as the island is reached for. For
+  example `{"island-shape": "pill", "open-on": "click", "devices-page": true}`. It knows `island-shape`, `open-on`,
+  `hover-delay`, `island-motion-ms`, `clock-date`, `clock-format`, `clock-meridiem`, `lyrics-online`, `lyrics-netease`,
+  `album-covers`, `track-peek`, `chimes`, `alert-power`, `alert-network`, `alert-bluetooth`, `alert-bluetooth-battery`,
+  `event-alerts`, `event-alert-minutes`, `devices-page` and `hidden-pages`, and `reduce-motion` of its own.
+- **At rest** it wakes once a minute, for the clock. The bars move while music plays, someone is at the computer and
+  nothing is fullscreen.

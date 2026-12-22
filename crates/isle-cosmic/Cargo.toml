@@ -1,0 +1,36 @@
+[package]
+name = "isle-cosmic"
+description = "The Isle island on the COSMIC desktop"
+version.workspace = true
+edition.workspace = true
+# cosmic-text and resvg need it.
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+isle-core.workspace = true
+
+anyhow.workspace = true
+# The words' shaping and their glyphs; fontconfig for the system's own fonts, behind Inter.
+cosmic-text = { version = "0.19", default-features = false, features = ["fontconfig", "std", "swash"] }
+dirs.workspace = true
+env_logger.workspace = true
+futures-util.workspace = true
+# Covers come as the player gives them: mostly JPEG and PNG, WebP from browsers.
+image = { workspace = true, features = ["jpeg", "webp"] }
+jiff.workspace = true
+log.workspace = true
+# Isle's icons are SVG; none of them has text or pictures in it.
+resvg = { version = "0.51", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
+tiny-skia = "0.12"
+tokio.workspace = true
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# COSMIC's own protocol (see protocols/), which tells when the panel comes over the island.
+wayland-scanner = "0.31"
+zbus.workspace = true

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zickrian
+
+use std::path::{Path, PathBuf};
+
+use isle_core::clock::Hours;
+use isle_core::motion::{MOTION_LEAST_MS, MOTION_MOST_MS, MOTION_MS};
+use serde::{Deserialize, Serialize};
+
+/// Joined to the screen's top with its shoulders, or floating free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    #[default]
+    Notch,
+    Pill,
+}
+
+/// 12- or 24-hour, or as COSMIC's own clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ClockFormat {
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "12h")]
+    Twelve,
+    #[serde(rename = "24h")]
+    TwentyFour,
+}
+
+/// What opens the island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenOn {
+    #[default]
+    Hover,
+    Click,
+}
+
+/// `~/.config/isle/cosmic.json`: the GNOME extension's settings by the same names and defaults, those COSMIC's island
+/// has. One left out, or a file that isn't there, is its default; a key Isle doesn't know is left alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Settings {
+    pub island_shape: Shape,
+    pub open_on: OpenOn,
+    /// How long the pointer rests on the island before it opens (ms).
+    pub hover_delay: u64,
+    pub island_motion_ms: u32,
+    /// No springs, fades or slides.
+    pub reduce_motion: bool,
+    pub clock_date: bool,
+    pub clock_format: ClockFormat,
+    pub clock_meridiem: bool,
+    pub lyrics_online: bool,
+    pub lyrics_netease: bool,
+    pub album_covers: bool,
+    pub track_peek: bool,
+    /// A sound as the timer ends and a reminder comes.
+    pub chimes: bool,
+    pub alert_power: bool,
+    pub alert_network: bool,
+    pub alert_bluetooth: bool,
+    pub alert_bluetooth_battery: bool,
+    pub event_alerts: bool,
+    pub event_alert_minutes: u32,
+    pub devices_page: bool,
+    pub hidden_pages: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            island_shape: Shape::Notch,
+            open_on: OpenOn::Hover,
+            hover_delay: 120,
+            island_motion_ms: MOTION_MS,
+            reduce_motion: false,
+            clock_date: false,
+            clock_format: ClockFormat::System,
+            clock_meridiem: true,
+            lyrics_online: true,
+            lyrics_netease: false,
+            album_covers: true,
+            track_peek: true,
+            chimes: true,
+            alert_power: true,
+            alert_network: true,
+            alert_bluetooth: true,
+            alert_bluetooth_battery: true,
+            event_alerts: true,
+            event_alert_minutes: 5,
+            devices_page: false,
+            hidden_pages: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn path() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("isle/cosmic.json"))
+    }
+
+    /// The file's settings; one that can't be read is said in the log and leaves the defaults.
+    pub fn load(path: &Path) -> Self {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                log::warn!("could not read {}: {err}", path.display());
+                return Self::default();
+            }
+        };
+        match serde_json::from_str::<Self>(&text) {
+            Ok(settings) => settings.kept(),
+            Err(err) => {
+                log::warn!(
+                    "{} has a mistake, so Isle's defaults are used: {err}",
+                    path.display()
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// Every number within what the GNOME extension's settings allow.
+    fn kept(mut self) -> Self {
+        self.hover_delay = self.hover_delay.clamp(60, 1000);
+        self.island_motion_ms = self.island_motion_ms.clamp(MOTION_LEAST_MS, MOTION_MOST_MS);
+        self.event_alert_minutes = self.event_alert_minutes.min(60);
+        self
+    }
+
+    /// How the island's clocks are written, `cosmic` being COSMIC's own clock's.
+    pub fn hours(&self, cosmic: CosmicClock) -> Hours {
+        let twelve = match self.clock_format {
+            ClockFormat::System => !cosmic.military,
+            ClockFormat::Twelve => true,
+            ClockFormat::TwentyFour => false,
+        };
+        Hours {
+            twelve,
+            meridiem: twelve && self.clock_meridiem,
+            seconds: cosmic.seconds,
+        }
+    }
+}
+
+/// What COSMIC's clock in the panel is set to (Settings → Time & Language).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CosmicClock {
+    pub military: bool,
+    pub seconds: bool,
+    /// 0 for Sunday.
+    pub first_weekday: u32,
+}
+
+impl CosmicClock {
+    /// From COSMIC's settings: the user's, else the system's, else as COSMIC comes.
+    pub fn load() -> Self {
+        let user = dirs::config_dir().map(|dir| dir.join("cosmic"));
+        let system = PathBuf::from("/usr/share/cosmic");
+        Self::read(&user.into_iter().chain([system]).collect::<Vec<_>>())
+    }
+
+    /// COSMIC keeps each setting in a file of its own, its value as RON writes it.
+    fn read(folders: &[PathBuf]) -> Self {
+        let value = |name: &str| {
+            folders.iter().find_map(|folder| {
+                let file = folder.join("com.system76.CosmicAppletTime/v1").join(name);
+                std::fs::read_to_string(file).ok()
+            })
+        };
+        let on = |name: &str| value(name).is_some_and(|text| text.trim() == "true");
+        Self {
+            military: on("military_time"),
+            seconds: on("show_seconds"),
+            // COSMIC counts from Monday, and comes with Sunday (6).
+            first_weekday: value("first_day_of_week")
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .map_or(0, |day| (day + 1) % 7),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_may_say_only_what_differs() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"island-shape": "pill", "glass-tint": 40}"#).unwrap();
+        assert_eq!(settings.island_shape, Shape::Pill);
+        assert_eq!(settings.hover_delay, 120);
+    }
+
+    #[test]
+    fn numbers_stay_within_their_limits() {
+        let settings = Settings {
+            hover_delay: 0,
+            island_motion_ms: 1,
+            event_alert_minutes: 900,
+            ..Settings::default()
+        }
+        .kept();
+        assert_eq!(settings.hover_delay, 60);
+        assert_eq!(settings.island_motion_ms, MOTION_LEAST_MS);
+        assert_eq!(settings.event_alert_minutes, 60);
+    }
+
+    #[test]
+    fn the_clock_is_cosmic_s_unless_told_otherwise() {
+        let dir = std::env::temp_dir().join(format!("isle-cosmic-clock-{}", std::process::id()));
+        let time = dir.join("com.system76.CosmicAppletTime/v1");
+        std::fs::create_dir_all(&time).unwrap();
+        std::fs::write(time.join("military_time"), "true").unwrap();
+        std::fs::write(time.join("first_day_of_week"), "0").unwrap();
+        let cosmic = CosmicClock::read(std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            cosmic,
+            CosmicClock {
+                military: true,
+                seconds: false,
+                first_weekday: 1
+            }
+        );
+        let mut settings = Settings::default();
+        assert!(!settings.hours(cosmic).twelve);
+        settings.clock_format = ClockFormat::Twelve;
+        assert!(settings.hours(cosmic).twelve && settings.hours(cosmic).meridiem);
+        // Nothing set anywhere: as COSMIC comes.
+        assert_eq!(CosmicClock::read(&[]).first_weekday, 0);
+    }
+}

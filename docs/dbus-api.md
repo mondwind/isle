@@ -408,3 +408,12 @@ Served by `isle-shelf` (not `isled`) as `io.github.zickrian.isle.ShelfWindow` at
 | `Hovering` | signal `as uris` | The files dragged over the window, for the island to light in their colours; empty once they leave. |
 | `SetSaves(b saves)` | | 1.5.4: the extension saves files on `Save`; until it says so (an older one), the helper shows no ↓. The extension says it whenever the helper starts. |
 | `Save` | signal `s uri` | 1.5.4: ↓ was pressed on a file the shelf keeps itself (in isled's shelf folder); the extension copies it into Downloads, as from its own tile, and only such a file. |
+
+## io.github.zickrian.isle.Cosmic1
+
+Not `isled`'s: the island on COSMIC (`isle-cosmic`) owns `io.github.zickrian.isle.Cosmic` and serves this at
+`/io/github/zickrian/isle/Cosmic`. A second island finds the name taken and exits.
+
+| Member | Type | Meaning |
+|---|---|---|
+| `Toggle(s page)` | | Opens the island on `page` (`home`, `music`, `timer`, `todo`, `calendar`, `devices`, or `""` for the usual one) with the keyboard in it; open there already, closes it; on another page, turns to it. `isle-cosmic --open [page]` calls it. |

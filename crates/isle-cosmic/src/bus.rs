@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zickrian
+
+//! The island's side of D-Bus, on a thread of its own: isled's properties and signals come in, the island's calls go
+//! out, and `isle-cosmic --open` reaches the island that runs.
+
+use anyhow::{Context, bail};
+use futures_util::StreamExt;
+use log::{debug, warn};
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use zbus::fdo::{DBusProxy, PropertiesProxy, RequestNameFlags, RequestNameReply};
+use zbus::names::InterfaceName;
+use zbus::proxy::CacheProperties;
+use zbus::{Connection, MatchRule, Message, MessageStream, interface, message};
+
+const DAEMON: &str = "io.github.zickrian.isle.Daemon";
+const DAEMON_PATH: &str = "/io/github/zickrian/isle/Daemon";
+/// The interfaces the island shows, before `io.github.zickrian.isle.`.
+const INTERFACES: [&str; 6] = [
+    "Media1",
+    "Pomodoro1",
+    "Todo1",
+    "Calendar1",
+    "Reminders1",
+    "System1",
+];
+const PREFIX: &str = "io.github.zickrian.isle.";
+
+const OWN: &str = "io.github.zickrian.isle.Cosmic";
+const OWN_PATH: &str = "/io/github/zickrian/isle/Cosmic";
+
+/// What reaches the island.
+#[derive(Debug, Clone)]
+pub enum Said {
+    /// isled is there (its properties follow), or gone.
+    Service(bool),
+    /// A property: its interface (the last part), its name and its JSON.
+    Property(String, String, String),
+    PhaseFinished(String, String),
+    System(String),
+    /// Open on a page ("" for the usual one), or close if it is open there.
+    Toggle(String),
+}
+
+/// What a call carries.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Body {
+    None,
+    Flag(bool),
+    Number(i64),
+    Id(u64),
+    Text(String),
+    Texts(String, String),
+    IdFlag(u64, bool),
+}
+
+/// A call to isled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub interface: &'static str,
+    pub method: &'static str,
+    pub body: Body,
+}
+
+/// Sends the island's calls.
+#[derive(Clone)]
+pub struct Bus(UnboundedSender<Call>);
+
+impl Bus {
+    pub fn call(&self, interface: &'static str, method: &'static str, body: Body) {
+        self.0
+            .send(Call {
+                interface,
+                method,
+                body,
+            })
+            .ok();
+    }
+}
+
+/// Starts the bus's thread; what it hears goes to `said`. Fails when an island runs already.
+pub fn start(said: Sender<Said>) -> anyhow::Result<Bus> {
+    let (send, calls) = unbounded_channel();
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("bus".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    ready.send(Err(err.into())).ok();
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                match connect(said.clone()).await {
+                    Ok(bus) => {
+                        ready.send(Ok(())).ok();
+                        if let Err(err) = run(&bus, &said, calls).await {
+                            warn!("the session bus went away: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        ready.send(Err(err)).ok();
+                    }
+                }
+            });
+        })?;
+    started.recv().context("the bus's thread stopped")??;
+    Ok(Bus(send))
+}
+
+/// `isle-cosmic --open [page]`: asks the island that runs.
+pub fn toggle(page: &str) -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let bus = Connection::session().await?;
+            bus.call_method(
+                Some(OWN),
+                OWN_PATH,
+                Some("io.github.zickrian.isle.Cosmic1"),
+                "Toggle",
+                &(page,),
+            )
+            .await
+            .context("the island isn't running")?;
+            Ok(())
+        })
+}
+
+/// The island's own object.
+struct Own(Sender<Said>);
+
+#[interface(name = "io.github.zickrian.isle.Cosmic1")]
+impl Own {
+    /// Opens the island on `page` with the keyboard in it, or closes it when it is open there.
+    fn toggle(&self, page: &str) -> zbus::fdo::Result<()> {
+        if !page.is_empty() && crate::pages::Page::from_id(page).is_none() {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "no page called `{page}`"
+            )));
+        }
+        self.0.send(Said::Toggle(page.to_owned())).ok();
+        Ok(())
+    }
+}
+
+async fn connect(said: Sender<Said>) -> anyhow::Result<Connection> {
+    let bus = zbus::connection::Builder::session()?
+        .serve_at(OWN_PATH, Own(said))?
+        .build()
+        .await
+        .context("could not connect to the session bus")?;
+    let claimed = bus
+        .request_name_with_flags(OWN, RequestNameFlags::DoNotQueue.into())
+        .await?;
+    if claimed != RequestNameReply::PrimaryOwner {
+        bail!("Isle's island is already running");
+    }
+    Ok(bus)
+}
+
+async fn run(
+    bus: &Connection,
+    said: &Sender<Said>,
+    mut calls: UnboundedReceiver<Call>,
+) -> anyhow::Result<()> {
+    let dbus = DBusProxy::new(bus).await?;
+    let mut owners = dbus
+        .receive_name_owner_changed_with_args(&[(0, DAEMON)])
+        .await?;
+    let rule = MatchRule::builder()
+        .msg_type(message::Type::Signal)
+        .sender(DAEMON)?
+        .path(DAEMON_PATH)?
+        .build();
+    let mut signals = MessageStream::for_match_rule(rule, bus, None).await?;
+    // Asked for by name, so D-Bus starts isled if it doesn't run yet.
+    if let Err(err) = bus
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "StartServiceByName",
+            &(DAEMON, 0u32),
+        )
+        .await
+    {
+        warn!("Isle's service could not be started: {err}");
+    }
+    let there = dbus.name_has_owner(DAEMON.try_into()?).await?;
+    service(bus, said, there).await;
+    loop {
+        tokio::select! {
+            changed = owners.next() => {
+                let Some(changed) = changed else { bail!("no more signals") };
+                let there = changed.args()?.new_owner().is_some();
+                service(bus, said, there).await;
+            }
+            signal = signals.next() => {
+                let Some(signal) = signal else { bail!("no more signals") };
+                if let Err(err) = hear(&signal?, said) {
+                    debug!("a signal of isled's could not be read: {err}");
+                }
+            }
+            call = calls.recv() => {
+                let Some(call) = call else { return Ok(()) };
+                let bus = bus.clone();
+                // Each on its own: a slow player holds up nothing else.
+                tokio::spawn(async move {
+                    if let Err(err) = send(&bus, &call).await {
+                        warn!("{}.{} failed: {err}", call.interface, call.method);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// isled came or went: what it says is read anew.
+async fn service(bus: &Connection, said: &Sender<Said>, there: bool) {
+    said.send(Said::Service(there)).ok();
+    if !there {
+        return;
+    }
+    for interface in INTERFACES {
+        if let Err(err) = read(bus, said, interface).await {
+            warn!("could not read {interface}: {err}");
+        }
+    }
+}
+
+/// Every property of one of isled's interfaces.
+async fn read(bus: &Connection, said: &Sender<Said>, interface: &str) -> anyhow::Result<()> {
+    let properties = PropertiesProxy::builder(bus)
+        .destination(DAEMON)?
+        .path(DAEMON_PATH)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let name = format!("{PREFIX}{interface}");
+    let all = properties
+        .get_all(InterfaceName::try_from(name.as_str())?)
+        .await?;
+    for (name, value) in all {
+        if let Ok(json) = String::try_from(value) {
+            said.send(Said::Property(interface.to_owned(), name, json))
+                .ok();
+        }
+    }
+    Ok(())
+}
+
+fn hear(signal: &Message, said: &Sender<Said>) -> anyhow::Result<()> {
+    let header = signal.header();
+    let member = header.member().map(|m| m.as_str()).unwrap_or_default();
+    let interface = header.interface().map(|i| i.as_str()).unwrap_or_default();
+    match (interface.strip_prefix(PREFIX).unwrap_or(interface), member) {
+        ("org.freedesktop.DBus.Properties", "PropertiesChanged") => {
+            let body = signal.body();
+            let (interface, changed, _): (
+                String,
+                std::collections::HashMap<String, zbus::zvariant::Value<'_>>,
+                Vec<String>,
+            ) = body.deserialize()?;
+            let Some(interface) = interface.strip_prefix(PREFIX) else {
+                return Ok(());
+            };
+            for (name, value) in changed {
+                if let Ok(json) = String::try_from(value) {
+                    said.send(Said::Property(interface.to_owned(), name, json))
+                        .ok();
+                }
+            }
+        }
+        ("Pomodoro1", "PhaseFinished") => {
+            let (finished, next) = signal.body().deserialize()?;
+            said.send(Said::PhaseFinished(finished, next)).ok();
+        }
+        ("System1", "Event") => {
+            said.send(Said::System(signal.body().deserialize()?)).ok();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn send(bus: &Connection, call: &Call) -> zbus::Result<()> {
+    let interface = format!("{PREFIX}{}", call.interface);
+    macro_rules! call {
+        ($body:expr) => {
+            bus.call_method(
+                Some(DAEMON),
+                DAEMON_PATH,
+                Some(interface.as_str()),
+                call.method,
+                $body,
+            )
+            .await
+        };
+    }
+    match &call.body {
+        Body::None => call!(&()),
+        Body::Flag(on) => call!(&(on,)),
+        Body::Number(n) => call!(&(n,)),
+        Body::Id(id) => call!(&(id,)),
+        Body::Text(text) => call!(&(text,)),
+        Body::Texts(a, b) => call!(&(a, b)),
+        Body::IdFlag(id, on) => call!(&(id, on)),
+    }
+    .map(drop)
+}

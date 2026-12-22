@@ -22,7 +22,8 @@ disagrees with this document is a bug in one or the other; fix both together.
 | keep my laptop fast and cool | never poll what can be watched; animate only while something moves |
 
 Out of scope for v1: water reminders (removed), notification banners in the
-island, and desktops other than GNOME.
+island. This is GNOME's island; what the ones on Windows and COSMIC share with it,
+and what they lack, is in [platforms.md](platforms.md).
 
 ## 2. Presentations
 

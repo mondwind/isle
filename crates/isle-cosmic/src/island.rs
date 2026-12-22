@@ -1,0 +1,2009 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zickrian
+
+//! The island itself: closed, saying something, or open; what it does with what isled says and what is pressed; and
+//! its picture. It knows nothing of Wayland: `window` hands it input and shows what it draws.
+
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use isle_core::clock::{self, Moment};
+use isle_core::motion::{Curve, Ease, Views, paced};
+use isle_core::pomodoro::Phase;
+use isle_core::shape::{Outline, Step};
+use isle_core::spring::{Spring, frame_step, gentle};
+use isle_core::{motion, timer};
+use jiff::ZonedDateTime;
+use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
+
+use crate::alerts::{self, Alert, Kind};
+use crate::bus::{Body, Call, Said};
+use crate::canvas::{Art, Canvas, Rect, Target, WHITE, figures, style};
+use crate::model::{Model, SystemEvent};
+use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
+use crate::settings::{CosmicClock, OpenOn, Settings, Shape};
+
+/// The window, always this large: the island grows in it, so nothing is laid out by COSMIC while it moves.
+pub const WIDTH: f32 = 800.0;
+pub const HEIGHT: f32 = 376.0;
+
+/// The closed notch, and the pill (the GNOME extension's in its top bar).
+const NOTCH: Look = Look::new(30.0, 10.0, 7.0, 0.0);
+const PILL: Look = Look::new(28.0, 14.0, 0.0, 3.0);
+const NOTCH_LEAST: f32 = 116.0;
+const PILL_LEAST: f32 = 88.0;
+const NOTCH_ALERT: Look = Look::new(alerts::HEIGHT, 18.0, 13.0, 0.0);
+const PILL_ALERT: Look = Look::new(alerts::HEIGHT, 25.0, 0.0, 8.0);
+const HEADER: f32 = 36.0;
+const PAGE: f32 = 150.0;
+const INSET: f32 = 20.0;
+const NOTCH_OPEN: Look = Look::new(HEADER + PAGE + INSET, 32.0, 22.0, 0.0);
+const PILL_OPEN: Look = Look::new(HEADER + PAGE + INSET, 32.0, 0.0, 8.0);
+const OPEN_WIDTH: f32 = 600.0;
+const LYRICS_WIDTH: f32 = 720.0;
+
+/// A sign beside the clock (the cover, the bars, the timer's ring), and the room between them.
+const SIGN: f32 = 18.0;
+const SIGN_GAP: f32 = 14.0;
+const CLOCK: crate::canvas::Style = figures(16.0, 600);
+
+const CLOSE_AFTER: Duration = Duration::from_millis(300);
+/// A page picked by hand is opened on again for this long.
+const PICKED_FOR: Duration = Duration::from_secs(300);
+/// An alert held under the pointer goes this long after it leaves.
+const ALERT_AFTER: Duration = Duration::from_millis(1500);
+/// A new song waits this long for its own cover.
+const COVER_WAIT: Duration = Duration::from_millis(400);
+const SLIDE: f32 = 48.0;
+const SLIDE_TIME: Duration = Duration::from_millis(260);
+/// The music's bars move this often: enough to dance, a third of what a display would ask for.
+const BARS_EVERY: Duration = Duration::from_millis(42);
+/// With an alarm to come the island looks at the clock this often, so one due as the computer slept is not missed.
+const NAP: Duration = Duration::from_secs(30);
+
+/// How the island stands: how tall, how round, its shoulders, and how far below the screen's top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    height: f32,
+    radius: f32,
+    shoulder: f32,
+    gap: f32,
+}
+
+impl Look {
+    const fn new(height: f32, radius: f32, shoulder: f32, gap: f32) -> Self {
+        Self {
+            height,
+            radius,
+            shoulder,
+            gap,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Closed,
+    Alert,
+    Open,
+}
+
+/// The time, by both clocks.
+#[derive(Debug, Clone)]
+pub struct Now {
+    pub steady: Instant,
+    pub wall: ZonedDateTime,
+}
+
+impl Now {
+    pub fn read() -> Self {
+        Self {
+            steady: Instant::now(),
+            wall: ZonedDateTime::now(),
+        }
+    }
+
+    fn ms(&self) -> i64 {
+        self.wall.timestamp().as_millisecond()
+    }
+
+    fn moment(&self) -> Moment {
+        Moment {
+            hour: self.wall.hour() as u32,
+            minute: self.wall.minute() as u32,
+            second: self.wall.second() as u32,
+            weekday: self.wall.weekday().to_sunday_zero_offset() as u32,
+            day: self.wall.day() as u32,
+            month: self.wall.month() as u32,
+        }
+    }
+}
+
+/// How much of the keyboard the island asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keyboard {
+    /// None: the app in front keeps it.
+    None,
+    /// Once it is clicked.
+    Click,
+    /// Now: it was opened from the keyboard.
+    Now,
+}
+
+/// A key the island knows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Key {
+    Escape,
+    Enter,
+    /// The next page, or the one before.
+    Page(bool),
+    /// The first page and on.
+    Tab(usize),
+    Left {
+        word: bool,
+        extend: bool,
+    },
+    Right {
+        word: bool,
+        extend: bool,
+    },
+    Home {
+        extend: bool,
+    },
+    End {
+        extend: bool,
+    },
+    Backspace {
+        word: bool,
+    },
+    Delete {
+        word: bool,
+    },
+    All,
+    Typed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+/// What the pointer is over, for its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    Nothing,
+    Button,
+    Words,
+}
+
+/// When the island has to be drawn again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Next {
+    /// With the display's next frame: something moves.
+    pub frame: bool,
+    pub at: Option<Instant>,
+}
+
+/// An alert on show, and when it goes; while it is held it doesn't.
+struct Shown {
+    alert: Alert,
+    until: Option<Instant>,
+    /// What is left of it while it is held, or while nobody is there to see it.
+    left: Duration,
+    width: f32,
+}
+
+struct Springs {
+    width: Spring,
+    height: Spring,
+    radius: Spring,
+    shoulder: Spring,
+    gap: Spring,
+    last: Option<Instant>,
+}
+
+impl Springs {
+    fn new(width: f32, look: Look) -> Self {
+        let spring = |value: f32| Spring::new(f64::from(value), gentle(motion::pace()));
+        Self {
+            width: spring(width),
+            height: spring(look.height),
+            radius: spring(look.radius),
+            shoulder: spring(look.shoulder),
+            gap: spring(look.gap),
+            last: None,
+        }
+    }
+
+    fn all(&mut self) -> [&mut Spring; 5] {
+        [
+            &mut self.width,
+            &mut self.height,
+            &mut self.radius,
+            &mut self.shoulder,
+            &mut self.gap,
+        ]
+    }
+
+    /// On towards `width` and `look`; whether they still move. `still`: there at once.
+    fn step(&mut self, width: f32, look: Look, now: Instant, still: bool) -> bool {
+        let to = [width, look.height, look.radius, look.shoulder, look.gap];
+        let dt = frame_step(
+            self.last
+                .map(|last| now.saturating_duration_since(last).as_secs_f64()),
+        );
+        let mut moves = false;
+        for (spring, to) in self.all().into_iter().zip(to) {
+            if still {
+                spring.reset(f64::from(to));
+            } else {
+                spring.set_target(f64::from(to));
+                moves |= !spring.step(dt);
+            }
+        }
+        self.last = moves.then_some(now);
+        moves
+    }
+}
+
+pub struct Island {
+    pub model: Model,
+    settings: Settings,
+    cosmic: CosmicClock,
+    ui: Ui,
+    art: Option<Art>,
+    views: Views<View>,
+    springs: Springs,
+    /// The page going as another comes: which, how far along, and whether the new one comes from the right.
+    turning: Option<(Page, Ease, bool)>,
+    alert: Option<Shown>,
+    waiting: VecDeque<Alert>,
+    /// The new song's alert, once its cover is there or it waited long enough for it.
+    song: Option<Instant>,
+    /// Alarms up to here were said (ms since 1970).
+    said_to: i64,
+    reminded: HashSet<u64>,
+    /// A phase that ended: its alert waits for isled's word of the next one.
+    phase: Option<(String, String)>,
+    pointer: Option<(f32, f32)>,
+    targets: Vec<Target<Action>>,
+    /// When the pointer's rest opens the island, and when its leaving closes it.
+    opens: Option<Instant>,
+    closes: Option<Instant>,
+    /// Opened from the keyboard: it stays until it is closed.
+    held: bool,
+    focused: bool,
+    /// The track being dragged, from and to (px).
+    seeking: Option<(f32, f32)>,
+    picked: Option<(Page, Instant)>,
+    /// Nobody has touched the computer for a while.
+    idle: bool,
+    calls: Vec<Call>,
+    chime: bool,
+    layer: Option<Pixmap>,
+    mask: Option<Mask>,
+}
+
+impl Island {
+    pub fn new(settings: Settings, cosmic: CosmicClock, now: &Now) -> Self {
+        motion::set_motion_time(settings.island_motion_ms);
+        let notch = settings.island_shape == Shape::Notch;
+        let (look, width) = if notch {
+            (NOTCH, NOTCH_LEAST)
+        } else {
+            (PILL, PILL_LEAST)
+        };
+        Self {
+            model: Model::default(),
+            settings,
+            cosmic,
+            ui: Ui::default(),
+            art: Some(Art::new()),
+            views: Views::new(View::Closed, now.steady),
+            springs: Springs::new(width, look),
+            turning: None,
+            alert: None,
+            waiting: VecDeque::new(),
+            song: None,
+            said_to: now.ms(),
+            reminded: HashSet::new(),
+            phase: None,
+            pointer: None,
+            targets: Vec::new(),
+            opens: None,
+            closes: None,
+            held: false,
+            focused: false,
+            seeking: None,
+            picked: None,
+            idle: false,
+            calls: Vec::new(),
+            chime: false,
+            layer: None,
+            mask: None,
+        }
+    }
+
+    /// The settings as they are now.
+    pub fn set(&mut self, settings: Settings, cosmic: CosmicClock) {
+        if (&settings, cosmic) == (&self.settings, self.cosmic) {
+            return;
+        }
+        motion::set_motion_time(settings.island_motion_ms);
+        for spring in self.springs.all() {
+            spring.set_pace(gentle(motion::pace()));
+        }
+        self.settings = settings;
+        self.cosmic = cosmic;
+        if self.model.service {
+            self.greet();
+        }
+    }
+
+    /// What isled does is told by the settings.
+    fn greet(&mut self) {
+        let (online, netease) = (self.settings.lyrics_online, self.settings.lyrics_netease);
+        self.call("Media1", "SetLyricsNetease", Body::Flag(netease));
+        self.call("Media1", "SetLyrics", Body::Flag(online));
+        self.watch();
+    }
+
+    /// What the pointer is over.
+    pub fn over(&self) -> Over {
+        let hit = self.pointer.and_then(|at| {
+            self.targets
+                .iter()
+                .rev()
+                .find(|target| target.rect.contains(at))
+        });
+        match hit.map(|target| &target.action) {
+            Some(Action::Type(_)) => Over::Words,
+            Some(_) => Over::Button,
+            None => Over::Nothing,
+        }
+    }
+
+    pub fn view(&self) -> View {
+        self.views.shown
+    }
+
+    #[cfg(test)]
+    fn page(&self) -> Page {
+        self.ui.page
+    }
+
+    /// The calls to make to isled.
+    pub fn calls(&mut self) -> Vec<Call> {
+        std::mem::take(&mut self.calls)
+    }
+
+    /// Whether to play the chime now.
+    pub fn chimes(&mut self) -> bool {
+        std::mem::take(&mut self.chime) && self.settings.chimes
+    }
+
+    pub fn keyboard(&self) -> Keyboard {
+        match self.view() {
+            View::Open if self.held && !self.focused => Keyboard::Now,
+            View::Open => Keyboard::Click,
+            _ => Keyboard::None,
+        }
+    }
+
+    fn call(&mut self, interface: &'static str, method: &'static str, body: Body) {
+        self.calls.push(Call {
+            interface,
+            method,
+            body,
+        });
+    }
+
+    // What isled says.
+
+    pub fn hear(&mut self, said: Said, now: &Now) {
+        match said {
+            Said::Service(there) => {
+                self.model = Model {
+                    service: there,
+                    ..Model::default()
+                };
+                if there {
+                    self.greet();
+                }
+            }
+            Said::Property(interface, name, json) => {
+                let before = (name == "NowPlaying").then(|| self.model.playing.clone());
+                self.model.take(&interface, &name, &json);
+                if let Some(before) = before {
+                    self.new_song(&before, now);
+                }
+                if (interface.as_str(), name.as_str()) == ("Pomodoro1", "State") {
+                    self.phase_over(now);
+                }
+            }
+            Said::PhaseFinished(finished, next) => {
+                self.phase = Some((finished, next));
+                self.phase_over(now);
+            }
+            Said::System(json) => match serde_json::from_str::<SystemEvent>(&json) {
+                Ok(event) => {
+                    if let Some(kind) = alerts::takes_back(&event) {
+                        self.take_back(&kind, now);
+                    }
+                    if let Some(alert) = alerts::of_system(&event, &self.settings) {
+                        self.say(alert, now);
+                    }
+                }
+                Err(err) => log::warn!("isled sent an event Isle can't read: {err}"),
+            },
+            Said::Toggle(page) => self.toggle(Page::from_id(&page), now),
+        }
+        self.tick(now);
+    }
+
+    /// Another song took over, not the first one heard of and not one still loading.
+    fn new_song(&mut self, before: &crate::model::NowPlaying, now: &Now) {
+        let song = &self.model.playing;
+        let other = (&before.title, &before.artist) != (&song.title, &song.artist);
+        if !self.settings.track_peek || self.view() == View::Open {
+            self.song = None;
+        } else if other && song.playing() && song.shows() && before.shows() {
+            let wait = if song.art_path.is_some() && song.art_path != before.art_path {
+                Duration::ZERO
+            } else {
+                COVER_WAIT
+            };
+            self.song = Some(now.steady + wait);
+        } else if self.song.is_some() && song.art_path != before.art_path {
+            self.song = Some(now.steady);
+        }
+    }
+
+    /// The timer's alert says what comes next, which isled tells in its state: before the signal or right after it.
+    fn phase_over(&mut self, now: &Now) {
+        let Some((finished, next)) = &self.phase else {
+            return;
+        };
+        let Some(view) = &self.model.timer else {
+            return;
+        };
+        let in_it = serde_json::to_value(view.phase).is_ok_and(|phase| phase == next.as_str());
+        if in_it && let Some(alert) = alerts::of_phase(finished, next, view) {
+            self.phase = None;
+            self.say(alert, now);
+        }
+    }
+
+    // Alerts.
+
+    /// Says `alert` now, or after those before it.
+    fn say(&mut self, alert: Alert, now: &Now) {
+        if let Some(shown) = self
+            .alert
+            .as_mut()
+            .filter(|shown| shown.alert.kind == alert.kind)
+        {
+            self.chime |= alert.chime;
+            shown.left = alert.length;
+            shown.until = shown.until.map(|_| now.steady + alert.length);
+            shown.alert = alert;
+            shown.width = 0.0;
+            return;
+        }
+        self.waiting.retain(|waiting| waiting.kind != alert.kind);
+        self.waiting.push_back(alert);
+        self.next_alert(now);
+    }
+
+    fn next_alert(&mut self, now: &Now) {
+        if self.view() == View::Open || self.alert.is_some() {
+            return;
+        }
+        let Some(alert) = self.waiting.pop_front() else {
+            return;
+        };
+        self.chime |= alert.chime;
+        let held = self.pointer.is_some() || (alert.sticky && self.idle);
+        self.alert = Some(Shown {
+            until: (!held).then(|| now.steady + alert.length),
+            left: alert.length,
+            width: 0.0,
+            alert,
+        });
+        self.show(View::Alert, true, now);
+    }
+
+    fn take_back(&mut self, kind: &Kind, now: &Now) {
+        self.waiting.retain(|alert| alert.kind != *kind);
+        if self
+            .alert
+            .as_ref()
+            .is_some_and(|shown| shown.alert.kind == *kind)
+        {
+            self.alert_over(now);
+        }
+    }
+
+    /// The alert on show goes; the next one comes, if any.
+    fn alert_over(&mut self, now: &Now) {
+        if let Some(shown) = self.alert.take() {
+            self.calls.extend(shown.alert.seen);
+        }
+        self.opens = None;
+        if self.view() == View::Alert {
+            if self.waiting.is_empty() {
+                self.show(View::Closed, false, now);
+            } else {
+                self.next_alert(now);
+            }
+        }
+    }
+
+    // Opening and closing.
+
+    fn show(&mut self, view: View, growing: bool, now: &Now) {
+        if self.settings.reduce_motion {
+            self.views.put(view, now.steady);
+        } else {
+            self.views.show(view, growing, now.steady);
+        }
+    }
+
+    /// From the keyboard: opens on `page`, turns to it, or closes when it is there.
+    fn toggle(&mut self, page: Option<Page>, now: &Now) {
+        if self.view() == View::Open {
+            match page {
+                Some(page) if page != self.ui.page => self.turn(page, now),
+                _ => self.close(now),
+            }
+            return;
+        }
+        self.open(page, true, now);
+    }
+
+    fn open(&mut self, page: Option<Page>, held: bool, now: &Now) {
+        let shown = Page::shown(&self.settings);
+        let alert = self.alert.take().map(|shown| {
+            self.calls.extend(shown.alert.seen);
+            shown.alert.page
+        });
+        let picked = self
+            .picked
+            .filter(|(_, at)| now.steady.saturating_duration_since(*at) < PICKED_FOR)
+            .map(|(page, _)| page);
+        // A page asked for by name opens even without a tab.
+        let page = page.unwrap_or_else(|| {
+            [alert, picked, Some(Page::Home)]
+                .into_iter()
+                .flatten()
+                .chain(self.model.playing.shows().then_some(Page::Music))
+                .find(|page| shown.contains(page))
+                .unwrap_or(shown[0])
+        });
+        self.ui.page = page;
+        self.ui.day = None;
+        self.ui.month = None;
+        self.turning = None;
+        self.held = held;
+        self.opens = None;
+        self.closes = None;
+        self.song = None;
+        self.show(View::Open, true, now);
+        self.watch();
+    }
+
+    pub fn close(&mut self, now: &Now) {
+        if self.view() != View::Open {
+            return;
+        }
+        self.held = false;
+        self.focused = false;
+        self.closes = None;
+        self.opens = None;
+        self.seeking = None;
+        self.ui.focus = None;
+        self.show(View::Closed, false, now);
+        self.watch();
+        self.next_alert(now);
+    }
+
+    fn turn(&mut self, page: Page, now: &Now) {
+        if page == self.ui.page {
+            return;
+        }
+        let forward = Page::ALL.iter().position(|p| *p == page)
+            > Page::ALL.iter().position(|p| *p == self.ui.page);
+        if !self.settings.reduce_motion {
+            let ease = Ease::at_rest(0.0, now.steady).towards(
+                1.0,
+                now.steady,
+                Duration::ZERO,
+                paced(SLIDE_TIME),
+                Curve::OutCubic,
+            );
+            self.turning = Some((self.ui.page, ease, forward));
+        }
+        self.ui.page = page;
+        self.ui.focus = None;
+        self.watch();
+    }
+
+    fn pick(&mut self, page: Page, now: &Now) {
+        self.picked = Some((page, now.steady));
+        self.turn(page, now);
+    }
+
+    /// isled looks at the player every second only while the song's position is on show.
+    fn watch(&mut self) {
+        let on = self.view() == View::Open && self.ui.page == Page::Music;
+        self.call("Media1", "SetWatching", Body::Flag(on));
+    }
+
+    // Input.
+
+    /// The pointer moved in the window, or left it.
+    pub fn point(&mut self, at: Option<(f32, f32)>, now: &Now) {
+        let came = at.is_some() && self.pointer.is_none();
+        let left = at.is_none() && self.pointer.is_some();
+        self.pointer = at;
+        if came {
+            self.closes = None;
+            if self.view() != View::Open && self.settings.open_on == OpenOn::Hover {
+                // An alert with a button is held to be read and pressed, not opened.
+                let asks = self
+                    .alert
+                    .as_ref()
+                    .is_some_and(|shown| shown.alert.button.is_some());
+                if !asks {
+                    self.opens =
+                        Some(now.steady + Duration::from_millis(self.settings.hover_delay));
+                }
+            }
+            if let Some(shown) = &mut self.alert
+                && let Some(until) = shown.until.take()
+            {
+                shown.left = until.saturating_duration_since(now.steady);
+            }
+        }
+        if left {
+            self.opens = None;
+            if self.view() == View::Open && !self.held && self.seeking.is_none() {
+                self.closes = Some(now.steady + CLOSE_AFTER);
+            }
+            self.resume_alert(now);
+        }
+        if let (Some(track), Some((x, _))) = (self.seeking, at) {
+            self.seek(track, x);
+        }
+    }
+
+    /// Nothing holds the alert any more: its time goes on.
+    fn resume_alert(&mut self, now: &Now) {
+        let (idle, pointed) = (self.idle, self.pointer.is_some());
+        if let Some(shown) = &mut self.alert
+            && shown.until.is_none()
+            && !pointed
+            && !(shown.alert.sticky && idle)
+        {
+            let left = if shown.alert.sticky {
+                shown.left
+            } else {
+                ALERT_AFTER
+            };
+            shown.until = Some(now.steady + left);
+        }
+    }
+
+    /// The song goes to where the track was pressed; until isled says so, the island shows it there itself.
+    fn seek(&mut self, (from, to): (f32, f32), x: f32) {
+        let share = ((x - from) / (to - from).max(1.0)).clamp(0.0, 1.0);
+        let song = &mut self.model.playing;
+        song.position_us = (song.length_us as f64 * f64::from(share)) as i64;
+        song.sampled_at_ms = ZonedDateTime::now().timestamp().as_millisecond();
+    }
+
+    pub fn press(&mut self, button: Button, now: &Now) {
+        match (button, self.view()) {
+            (Button::Middle, _) => self.call("Media1", "PlayPause", Body::None),
+            (Button::Right, View::Alert) => self.alert_over(now),
+            (Button::Right, _) => {
+                if self.model.playing.available {
+                    self.call("Media1", "Raise", Body::None);
+                }
+            }
+            (Button::Left, view) => {
+                let hit = self.pointer.and_then(|at| {
+                    self.targets
+                        .iter()
+                        .rev()
+                        .find(|target| target.rect.contains(at))
+                        .map(|target| target.action.clone())
+                });
+                match (hit, view) {
+                    (Some(action), _) => self.act(action, now),
+                    (None, View::Open) => self.ui.focus = None,
+                    (None, _) => self.open(None, false, now),
+                }
+            }
+        }
+        self.tick(now);
+    }
+
+    pub fn release(&mut self, now: &Now) {
+        if self.seeking.take().is_some() {
+            let to = self.model.playing.position_us;
+            self.call("Media1", "SetPosition", Body::Number(to));
+            if self.pointer.is_none() && !self.held {
+                self.closes = Some(now.steady + CLOSE_AFTER);
+            }
+        }
+    }
+
+    /// The wheel or two fingers, `by` px down.
+    pub fn scroll(&mut self, by: f32, notch: bool, now: &Now) {
+        if self.view() != View::Open {
+            return;
+        }
+        let top = self.look().gap + HEADER;
+        if self.pointer.is_some_and(|(_, y)| y < top) {
+            // One page a click of the wheel; fingers would run through them all.
+            if notch {
+                self.step_page(by > 0.0, false, now);
+            }
+            return;
+        }
+        let page = self.ui.page;
+        if let Some((at, most)) = self.ui.scroll.get_mut(&page) {
+            *at = (*at + by).clamp(0.0, *most);
+        }
+    }
+
+    fn step_page(&mut self, forward: bool, round: bool, now: &Now) {
+        let shown = Page::shown(&self.settings);
+        let at = shown
+            .iter()
+            .position(|page| *page == self.ui.page)
+            .unwrap_or(0);
+        let to = match (forward, round) {
+            (true, true) => (at + 1) % shown.len(),
+            (false, true) => (at + shown.len() - 1) % shown.len(),
+            (true, false) => (at + 1).min(shown.len() - 1),
+            (false, false) => at.saturating_sub(1),
+        };
+        self.pick(shown[to], now);
+    }
+
+    fn act(&mut self, action: Action, now: &Now) {
+        match action {
+            Action::Show(page) => self.pick(page, now),
+            Action::Call(call) => {
+                self.calls.push(call);
+                // An alert's button answers it.
+                if self.view() == View::Alert {
+                    self.alert_over(now);
+                }
+            }
+            Action::Seek(from, to) => {
+                self.seeking = Some((from, to));
+                if let Some((x, _)) = self.pointer {
+                    self.seek((from, to), x);
+                }
+            }
+            Action::Lyrics => self.ui.lyrics = !self.ui.lyrics,
+            Action::Tick(id, done) => {
+                if done {
+                    self.ui.ticked.insert(id, now.steady);
+                } else {
+                    self.ui.ticked.remove(&id);
+                }
+                self.call("Todo1", "SetDone", Body::IdFlag(id, done));
+            }
+            Action::Type(field) => {
+                self.ui.focus = Some(field);
+                self.ui.field(field).end(false);
+            }
+            Action::Enter(field) => self.enter(field, now),
+            Action::Day(day) => {
+                self.ui.day = Some(day);
+                self.ui.month = None;
+            }
+            Action::Month(by) => {
+                let today = now.wall.date();
+                let month = self.ui.month.unwrap_or(self.ui.selected(today));
+                self.ui.month = Some(calendar::turned(month, by));
+            }
+            Action::Today => {
+                self.ui.day = None;
+                self.ui.month = None;
+            }
+        }
+    }
+
+    /// What was typed is kept.
+    fn enter(&mut self, field: Field, now: &Now) {
+        let text = self.ui.field(field).text().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        match field {
+            Field::Task => self.call("Todo1", "Add", Body::Text(text)),
+            Field::Event => {
+                let day = self.ui.selected(now.wall.date()).to_string();
+                self.call("Calendar1", "Add", Body::Texts(day, text));
+            }
+        }
+        self.ui.field(field).clear();
+        // The new one is at the end.
+        if field == Field::Task {
+            self.ui.scroll.insert(Page::Reminders, (f32::MAX, f32::MAX));
+        }
+    }
+
+    /// The keyboard came to the island, or left it.
+    pub fn focus(&mut self, on: bool, now: &Now) {
+        self.focused = on;
+        if !on {
+            self.ui.focus = None;
+            if self.held {
+                self.close(now);
+            } else if self.view() == View::Open && self.pointer.is_none() {
+                self.closes = Some(now.steady + CLOSE_AFTER);
+            }
+        }
+    }
+
+    pub fn key(&mut self, key: Key, now: &Now) {
+        if self.view() != View::Open {
+            return;
+        }
+        match (&key, self.ui.focus) {
+            (Key::Page(forward), _) => return self.step_page(*forward, true, now),
+            (Key::Tab(index), _) => {
+                if let Some(page) = Page::shown(&self.settings).get(*index) {
+                    self.pick(*page, now);
+                }
+                return;
+            }
+            (Key::Escape, Some(_)) => {
+                self.ui.focus = None;
+                return;
+            }
+            (Key::Escape, None) => return self.close(now),
+            _ => {}
+        }
+        let Some(field) = self.ui.focus else {
+            self.page_key(key, now);
+            return;
+        };
+        if key == Key::Enter {
+            return self.enter(field, now);
+        }
+        let edit = self.ui.field(field);
+        match key {
+            Key::Left { word, extend } => edit.left(word, extend),
+            Key::Right { word, extend } => edit.right(word, extend),
+            Key::Home { extend } => edit.home(extend),
+            Key::End { extend } => edit.end(extend),
+            Key::Backspace { word } => {
+                edit.backspace(word);
+            }
+            Key::Delete { word } => {
+                edit.delete(word);
+            }
+            Key::All => edit.select_all(),
+            Key::Typed(text) => {
+                edit.insert(&text);
+            }
+            _ => {}
+        }
+    }
+
+    /// A key while nothing is typed: Space plays or starts, a letter begins a new line where the page has a field.
+    fn page_key(&mut self, key: Key, now: &Now) {
+        let field = match self.ui.page {
+            Page::Reminders => Some(Field::Task),
+            Page::Calendar => Some(Field::Event),
+            _ => None,
+        };
+        match (key, field) {
+            (Key::Typed(text), None) if text == " " => {
+                let idle = timer::idle_view(&self.model.timer_config);
+                let action = match self.ui.page {
+                    Page::Timer => {
+                        pages::timer::main_action(self.model.timer.as_ref().unwrap_or(&idle)).1
+                    }
+                    _ => pages::call("Media1", "PlayPause", Body::None),
+                };
+                self.act(action, now);
+            }
+            (Key::Left { .. }, _) => self.step_page(false, false, now),
+            (Key::Right { .. }, _) => self.step_page(true, false, now),
+            (Key::Typed(text), Some(field)) if !text.trim().is_empty() => {
+                self.ui.focus = Some(field);
+                self.ui.field(field).insert(&text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Nobody touched the computer for a while, or someone is back.
+    pub fn rest(&mut self, idle: bool, now: &Now) {
+        self.idle = idle;
+        if idle {
+            if let Some(shown) = self.alert.as_mut().filter(|shown| shown.alert.sticky)
+                && let Some(until) = shown.until.take()
+            {
+                shown.left = until.saturating_duration_since(now.steady);
+            }
+        } else {
+            self.resume_alert(now);
+        }
+    }
+
+    // Time.
+
+    /// Does what is due by `now`.
+    pub fn tick(&mut self, now: &Now) {
+        let due = |at: Option<Instant>| at.is_some_and(|at| at <= now.steady);
+        if due(self.opens) {
+            self.open(None, false, now);
+        }
+        if due(self.closes) {
+            self.closes = None;
+            // Not while something is being written.
+            let writes = self.focused && self.ui.focus.is_some();
+            if !writes && self.pointer.is_none() {
+                self.close(now);
+            }
+        }
+        if due(self.alert.as_ref().and_then(|shown| shown.until)) {
+            self.alert_over(now);
+        }
+        if due(self.song) {
+            self.song = None;
+            let alert = alerts::of_song(&self.model.playing);
+            self.say(alert, now);
+        }
+        self.ui
+            .ticked
+            .retain(|_, at| now.steady.saturating_duration_since(*at) < reminders::LINGER);
+        self.remind(now);
+    }
+
+    fn remind(&mut self, now: &Now) {
+        let ms = now.ms();
+        let due: Vec<Alert> = self
+            .model
+            .reminders
+            .iter()
+            .filter(|reminder| reminder.due_ms <= ms && !self.reminded.contains(&reminder.id))
+            .map(alerts::of_reminder)
+            .collect();
+        for alert in due {
+            if let Kind::Reminder(id) = alert.kind {
+                self.reminded.insert(id);
+            }
+            self.say(alert, now);
+        }
+        // The clock was set back: what is to come again is said again.
+        self.said_to = self.said_to.min(ms);
+        if self.settings.event_alerts {
+            let tz = now.wall.time_zone();
+            let minutes = self.settings.event_alert_minutes;
+            let events = std::mem::take(&mut self.model.events);
+            let due: Vec<Alert> = alerts::alarms(&events, self.said_to, minutes, tz)
+                .iter()
+                .take_while(|alarm| alarm.at_ms <= ms)
+                .filter(|alarm| !alarm.stale(ms))
+                .map(|alarm| {
+                    let hours = with_cx(self, now, |_, cx| calendar::hours(cx, alarm.event));
+                    alarm.alert(hours)
+                })
+                .collect();
+            self.model.events = events;
+            for alert in due {
+                self.say(alert, now);
+            }
+        }
+        self.said_to = ms;
+    }
+
+    /// When something is next due or changes by itself; unseen (a fullscreen app is over it), only what is due.
+    fn wakes(&self, now: &Now, frame: bool, seen: bool) -> Next {
+        let mut at: Option<Instant> = None;
+        let mut by = |when: Instant| at = Some(at.map_or(when, |at| at.min(when)));
+        let in_ms = |ms: i64| now.steady + Duration::from_millis(ms.max(1) as u64);
+        for when in [self.opens, self.closes, self.song].into_iter().flatten() {
+            by(when);
+        }
+        if let Some(until) = self.alert.as_ref().and_then(|shown| shown.until) {
+            by(until);
+        }
+        for ticked in self.ui.ticked.values() {
+            by(*ticked + reminders::LINGER);
+        }
+        let second = now.wall.second() as u32;
+        let ms = now.wall.millisecond() as u32;
+        by(in_ms(i64::from(clock::next_tick_ms(
+            self.cosmic.seconds,
+            second,
+            ms,
+        ))));
+
+        // The timer's seconds, wherever it shows.
+        let page = |page: Page| self.view() == View::Open && self.ui.page == page;
+        let timer_shows = self.view() == View::Closed || page(Page::Timer) || page(Page::Home);
+        if let Some(view) = self.model.timer.as_ref().filter(|view| view.running)
+            && timer_shows
+            && seen
+        {
+            let left = timer::remaining(view, now.ms());
+            by(in_ms(left % 1000 + 5));
+        }
+        let song = &self.model.playing;
+        if song.playing() && seen {
+            if self.view() == View::Closed && !self.idle && !self.settings.reduce_motion {
+                by(now.steady + BARS_EVERY);
+            }
+            if page(Page::Music) {
+                by(in_ms(250));
+                if self.ui.lyrics {
+                    let ms = song.position_at(now.ms()) / 1000;
+                    if let Some(next) = self.model.lyrics.until_next(ms) {
+                        by(in_ms((next as f64 / song.rate.max(0.1)) as i64));
+                    }
+                }
+            }
+        }
+        // Alarms: naps, as the steady clock stands still while the computer sleeps.
+        let tz = now.wall.time_zone();
+        let minutes = self.settings.event_alert_minutes;
+        let alarm = alerts::alarms(&self.model.events, now.ms(), minutes, tz)
+            .first()
+            .map(|alarm| alarm.at_ms)
+            .filter(|_| self.settings.event_alerts);
+        let reminder = self
+            .model
+            .reminders
+            .iter()
+            .filter(|reminder| !self.reminded.contains(&reminder.id))
+            .map(|reminder| reminder.due_ms)
+            .min();
+        if let Some(due) = alarm.into_iter().chain(reminder).min() {
+            by(in_ms(due - now.ms()).min(now.steady + NAP));
+        }
+        Next { frame, at }
+    }
+
+    /// When something is next due while nothing can be drawn.
+    pub fn due(&self, now: &Now) -> Option<Instant> {
+        self.wakes(now, false, false).at
+    }
+
+    /// Whether the sung line is still sliding to its place.
+    fn lyrics_slide(&self, now: &Now) -> bool {
+        let song = &self.model.playing;
+        if self.view() != View::Open
+            || self.ui.page != Page::Music
+            || !self.ui.lyrics
+            || !song.playing()
+        {
+            return false;
+        }
+        let ms = song.position_at(now.ms()) / 1000;
+        self.model
+            .lyrics
+            .line_at(ms)
+            .is_some_and(|line| ms - self.model.lyrics.lines[line].time_ms < 450)
+    }
+
+    // Drawing.
+
+    fn look(&self) -> Look {
+        let notch = self.settings.island_shape == Shape::Notch;
+        match (self.view(), notch) {
+            (View::Closed, true) => NOTCH,
+            (View::Closed, false) => PILL,
+            (View::Alert, true) => NOTCH_ALERT,
+            (View::Alert, false) => PILL_ALERT,
+            (View::Open, notch) => {
+                let mut look = if notch { NOTCH_OPEN } else { PILL_OPEN };
+                if self.ui.page == Page::Home && home::rows(&Page::shown(&self.settings)).len() > 1
+                {
+                    look.height += home::SECOND;
+                }
+                look
+            }
+        }
+    }
+
+    /// Draws the island at `scale`; what of the window it takes (px), and when to draw it next.
+    pub fn draw(&mut self, scale: f32, now: &Now) -> (Rect, Next) {
+        let (w, h) = (
+            (WIDTH * scale).round() as u32,
+            (HEIGHT * scale).round() as u32,
+        );
+        if self
+            .layer
+            .as_ref()
+            .is_none_or(|l| (l.width(), l.height()) != (w, h))
+        {
+            self.layer = Pixmap::new(w, h);
+            self.mask = Mask::new(w, h);
+        }
+        let (Some(mut layer), Some(mut mask)) = (self.layer.take(), self.mask.take()) else {
+            return (Rect::default(), self.wakes(now, false, true));
+        };
+        self.views.prune(now.steady);
+        self.turning = self
+            .turning
+            .take()
+            .filter(|(_, ease, _)| !ease.done(now.steady));
+
+        layer.fill(tiny_skia::Color::TRANSPARENT);
+        self.targets.clear();
+        let mut targets = std::mem::take(&mut self.targets);
+        let mut art = self.art.take().unwrap_or_else(Art::new);
+        let mut canvas = Canvas {
+            layer: &mut layer,
+            art: &mut art,
+            scale,
+            pointer: self.pointer,
+            targets: &mut targets,
+            shift: (0.0, 0.0),
+            alpha: 1.0,
+            clip: None,
+        };
+
+        let look = self.look();
+        let width = self.width(&mut canvas, now);
+        let still = self.settings.reduce_motion;
+        let moves = self.springs.step(width, look, now.steady, still);
+
+        let mut views = Vec::new();
+        self.views.each_into(now.steady, &mut views);
+        for (view, alpha, y, _) in views {
+            canvas.alpha = alpha as f32;
+            canvas.shift = (0.0, y as f32 + self.springs.gap.value as f32);
+            if canvas.alpha > 0.0 {
+                self.draw_view(&mut canvas, view, now);
+            }
+        }
+        self.art = Some(art);
+        self.targets = targets;
+
+        let outline = self.outline();
+        let (l, t, r, b) = outline.bounds();
+        let bounds = Rect::new(l as f32, t as f32, (r - l) as f32, (b - t) as f32);
+        mask.clear();
+        if let Some(path) = path(&outline) {
+            let at = Transform::from_scale(scale, scale);
+            mask.fill_path(&path, FillRule::Winding, true, at);
+        }
+        self.layer = Some(layer);
+        self.mask = Some(mask);
+        let frame = moves
+            || self.turning.is_some()
+            || self.views.end() > now.steady
+            || self.lyrics_slide(now);
+        (bounds, self.wakes(now, frame, true))
+    }
+
+    fn outline(&self) -> Outline {
+        let s = &self.springs;
+        let (middle, half) = (f64::from(WIDTH) / 2.0, s.width.value / 2.0);
+        Outline {
+            left: middle - half,
+            right: middle + half,
+            bottom: s.gap.value + s.height.value,
+            radius: s.radius.value,
+            shoulder: s.shoulder.value,
+            pill: (self.settings.island_shape == Shape::Pill)
+                .then_some((s.gap.value, s.radius.value)),
+            split: None,
+        }
+    }
+
+    /// The island as the display takes it: black in its outline, what was drawn on top, nothing round it. `into` is
+    /// the window's pixels (`stride` bytes a row); only `part` of it (px) is written.
+    pub fn put(&self, into: &mut [u8], stride: usize, part: [u32; 4]) {
+        let (Some(layer), Some(mask)) = (&self.layer, &self.mask) else {
+            return;
+        };
+        let width = layer.width() as usize;
+        let [l, t, r, b] = part.map(|v| v as usize);
+        let (r, b) = (r.min(width), b.min(layer.height() as usize));
+        for y in t..b {
+            let row = &mut into[y * stride..][..width * 4];
+            let from = &layer.data()[y * width * 4..][..width * 4];
+            let cover = &mask.data()[y * width..][..width];
+            for x in l..r {
+                let share = u32::from(cover[x]);
+                let of = |c: u8| ((u32::from(c) * share + 127) / 255) as u8;
+                let px = &from[x * 4..x * 4 + 4];
+                // Little-endian ARGB: blue first.
+                row[x * 4..x * 4 + 4].copy_from_slice(&[of(px[2]), of(px[1]), of(px[0]), cover[x]]);
+            }
+        }
+    }
+
+    /// How wide the island is to be.
+    fn width(&mut self, c: &mut Draw, now: &Now) -> f32 {
+        match self.view() {
+            View::Open => self.open_width(),
+            View::Alert => match &mut self.alert {
+                Some(shown) => {
+                    if shown.width == 0.0 {
+                        shown.width = alerts::width(c, &shown.alert);
+                    }
+                    shown.width
+                }
+                None => alerts::HEIGHT * 4.0,
+            },
+            View::Closed => {
+                let notch = self.settings.island_shape == Shape::Notch;
+                let (least, inset) = if notch {
+                    (NOTCH_LEAST, 15.0)
+                } else {
+                    (PILL_LEAST, 8.0)
+                };
+                let clock = c.measure(&clock::steady(&self.clock(now)), CLOCK);
+                let side = self.signs(c, now);
+                let side = if side > 0.0 { side + SIGN_GAP } else { 0.0 };
+                (clock + 2.0 * (side + inset)).ceil().max(least)
+            }
+        }
+    }
+
+    fn open_width(&self) -> f32 {
+        if self.ui.page == Page::Music && self.ui.lyrics && self.model.playing.available {
+            LYRICS_WIDTH
+        } else {
+            OPEN_WIDTH
+        }
+    }
+
+    fn clock(&self, now: &Now) -> String {
+        let at = now.moment();
+        let (time, half) = self.settings.hours(self.cosmic).time(at);
+        let mut text = if self.settings.clock_date {
+            format!("{} {time}", clock::short_day(at))
+        } else {
+            time
+        };
+        if !half.is_empty() {
+            text.push(' ');
+            text.push_str(half);
+        }
+        text
+    }
+
+    /// The timer, while a phase is under way.
+    fn timing(&self) -> Option<&isle_core::pomodoro::PomodoroView> {
+        self.model
+            .timer
+            .as_ref()
+            .filter(|view| view.phase != Phase::Idle)
+    }
+
+    fn time_left(&self, now: &Now) -> String {
+        self.timing()
+            .map(|view| timer::clock(timer::remaining(view, now.ms())))
+            .unwrap_or_default()
+    }
+
+    /// How wide the wider sign beside the clock is; the clock stays in the middle.
+    fn signs(&self, c: &mut Draw, now: &Now) -> f32 {
+        match (self.model.playing.shows(), self.timing().is_some()) {
+            (false, false) => 0.0,
+            (false, true) => {
+                let left = clock::steady(&self.time_left(now));
+                c.measure(&left, figures(13.5, 700)).max(SIGN)
+            }
+            _ => SIGN,
+        }
+    }
+
+    fn draw_view(&mut self, c: &mut Draw, view: View, now: &Now) {
+        match view {
+            View::Closed => self.draw_closed(c, now),
+            View::Alert => {
+                if let Some(shown) = self.alert.take() {
+                    let area = Rect::new(
+                        (WIDTH - shown.width) / 2.0,
+                        0.0,
+                        shown.width,
+                        alerts::HEIGHT,
+                    );
+                    with_cx(self, now, |_, cx| alerts::draw(c, cx, &shown.alert, area));
+                    self.alert = Some(shown);
+                }
+            }
+            View::Open => self.draw_open(c, now),
+        }
+    }
+
+    fn draw_closed(&mut self, c: &mut Draw, now: &Now) {
+        let notch = self.settings.island_shape == Shape::Notch;
+        let look = if notch { NOTCH } else { PILL };
+        let cy = look.height / 2.0;
+        let clock = self.clock(now);
+        let wide = c.centred(&clock, CLOCK, WIDTH / 2.0, cy, WHITE, 1.0);
+        let left = WIDTH / 2.0 - wide / 2.0 - SIGN_GAP;
+        let right = WIDTH / 2.0 + wide / 2.0 + SIGN_GAP;
+        let playing = self.model.playing.shows();
+        if playing {
+            let art = Rect::new(left - SIGN, cy - SIGN / 2.0, SIGN, SIGN);
+            with_cx(self, now, |_, cx| pages::music::cover(c, cx, art, 5.0));
+        }
+        let Some(view) = self.timing() else {
+            if playing {
+                self.bars(c, right, cy, now);
+            }
+            return;
+        };
+        let ink = pages::timer::ink(view.phase);
+        let ring = if playing { right } else { left - SIGN };
+        let share = pages::timer::share(view, now.ms());
+        c.circle(ring + SIGN / 2.0, cy, SIGN / 2.0 - 1.5, 2.5, ink, 0.25);
+        c.arc(
+            ring + SIGN / 2.0,
+            cy,
+            SIGN / 2.0 - 1.5,
+            2.5,
+            share,
+            ink,
+            1.0,
+        );
+        if !playing {
+            c.text(
+                &self.time_left(now),
+                figures(13.5, 700),
+                right,
+                cy,
+                ink,
+                1.0,
+            );
+        }
+    }
+
+    /// The music's bars: dancing while it plays, still while it doesn't or nobody is there.
+    fn bars(&self, c: &mut Draw, x: f32, cy: f32, now: &Now) {
+        const REST: [f32; 4] = [0.45, 1.0, 0.7, 0.35];
+        // Each its own pace (Hz) and start, so they never move as one.
+        const PACE: [(f64, f64); 4] = [(1.31, 0.0), (1.07, 2.1), (1.53, 4.0), (1.19, 5.3)];
+        let dances = self.model.playing.playing() && !self.idle && !self.settings.reduce_motion;
+        let t = now.ms() as f64 / 1000.0;
+        for (i, rest) in REST.into_iter().enumerate() {
+            let share = if dances {
+                let (pace, start) = PACE[i];
+                0.62 + 0.38 * (t * pace * std::f64::consts::TAU + start).sin() as f32
+            } else {
+                rest
+            };
+            let tall = (14.0 * share).max(3.0);
+            let alpha = if self.model.playing.playing() {
+                1.0
+            } else {
+                0.43
+            };
+            let bar = Rect::new(x + i as f32 * 5.0, cy - tall / 2.0, 3.0, tall);
+            c.fill(bar, 1.5, WHITE, alpha);
+        }
+    }
+
+    fn draw_open(&mut self, c: &mut Draw, now: &Now) {
+        let width = self.open_width();
+        let left = (WIDTH - width) / 2.0;
+        self.draw_header(c, left + 12.0, left + width - INSET, now);
+
+        let (shift, alpha) = (c.shift, c.alpha);
+        let body = |page: Page| {
+            let tall = if page == Page::Home {
+                PAGE + home::SECOND
+            } else {
+                PAGE
+            };
+            Rect::new(left + INSET, HEADER, width - 2.0 * INSET, tall)
+        };
+        let share = self
+            .turning
+            .as_ref()
+            .map_or(1.0, |(_, ease, _)| ease.value(now.steady) as f32);
+        if let Some((page, _, forward)) = self.turning {
+            let side = if forward { -SLIDE } else { SLIDE };
+            // What goes can't be pressed.
+            c.alpha = alpha * (1.0 - 2.0 * share).max(0.0) * 0.5;
+            c.shift.0 = shift.0 + side * share;
+            self.draw_page(c, page, body(page), now);
+            c.shift.0 = shift.0 - side * (1.0 - share);
+            c.alpha = alpha * share;
+        }
+        self.draw_page(c, self.ui.page, body(self.ui.page), now);
+        (c.shift, c.alpha) = (shift, alpha);
+    }
+
+    fn draw_page(&mut self, c: &mut Draw, page: Page, area: Rect, now: &Now) {
+        let service = self.model.service;
+        with_cx(self, now, |_, cx| {
+            if !service {
+                let area = Rect { h: PAGE, ..area };
+                return pages::empty(
+                    c,
+                    area,
+                    "warning-symbolic",
+                    "Isle\u{2019}s service isn\u{2019}t running",
+                    "The island comes back to life once isled does",
+                );
+            }
+            match page {
+                Page::Home => home::draw(c, cx, area),
+                Page::Music => pages::music::draw(c, cx, area),
+                Page::Timer => pages::timer::draw(c, cx, area),
+                Page::Reminders => reminders::draw(c, cx, area),
+                Page::Calendar => calendar::draw(c, cx, area),
+                Page::Devices => pages::devices::draw(c, cx, area),
+            }
+        });
+    }
+
+    /// The tabs, the page on show named; the date and the time at the right.
+    fn draw_header(&mut self, c: &mut Draw, left: f32, right: f32, now: &Now) {
+        let cy = 18.0;
+        let mut x = left;
+        for page in Page::shown(&self.settings) {
+            let on = page == self.ui.page;
+            let set = style(13.0, 600);
+            let mut wide = 16.0 + 20.0;
+            if on {
+                wide += 6.0 + c.measure(page.name(), set);
+            }
+            let tab = Rect::new(x, cy - 13.0, wide, 26.0);
+            let lit = c.target(tab, Action::Show(page));
+            if on {
+                c.fill(tab, 13.0, WHITE, 0.14);
+                c.text(page.name(), set, x + 32.0, cy, WHITE, 1.0);
+            }
+            let alpha = if on || lit { 1.0 } else { 0.6 };
+            c.icon(page.icon(on), x + 18.0, cy, 16.0, WHITE, alpha);
+            x += wide + 2.0;
+        }
+        let at = now.moment();
+        let (mut time, half) = self.settings.hours(self.cosmic).time(at);
+        if !half.is_empty() {
+            time = format!("{time} {half}");
+        }
+        let wide = c.ending(&time, figures(13.0, 600), right, cy, WHITE, 1.0);
+        c.ending(
+            &clock::long_day(at),
+            style(13.0, 400),
+            right - wide - 8.0,
+            cy,
+            WHITE,
+            0.9,
+        );
+    }
+}
+
+/// Runs `f` with what the pages draw from.
+fn with_cx<R>(island: &mut Island, now: &Now, f: impl FnOnce(Instant, &mut Cx) -> R) -> R {
+    let hours = island.settings.hours(island.cosmic);
+    let mut cx = Cx {
+        model: &island.model,
+        settings: &island.settings,
+        ui: &mut island.ui,
+        hours,
+        first_weekday: island.cosmic.first_weekday,
+        now: now.steady,
+        now_ms: now.ms(),
+        at: now.moment(),
+        today: now.wall.date(),
+    };
+    f(now.steady, &mut cx)
+}
+
+/// The outline as tiny-skia draws it.
+fn path(outline: &Outline) -> Option<tiny_skia::Path> {
+    // How far a cubic's handles go along a quarter circle's tangents.
+    const K: f64 = 0.552_284_75;
+    let mut path = PathBuilder::new();
+    let mut at = (0.0, 0.0);
+    for step in outline.steps() {
+        match step {
+            Step::Move(x, y) => {
+                path.move_to(x as f32, y as f32);
+                at = (x, y);
+            }
+            Step::Line(x, y) => {
+                path.line_to(x as f32, y as f32);
+                at = (x, y);
+            }
+            Step::Arc { to, clockwise, .. } => {
+                let (dx, dy) = (to.0 - at.0, to.1 - at.1);
+                // A quarter circle leaves along one axis and arrives along the other; which first tells its turn.
+                let across = (dx * dy > 0.0) == clockwise;
+                let (a, b) = if across {
+                    ((at.0 + dx * K, at.1), (to.0, to.1 - dy * K))
+                } else {
+                    ((at.0, at.1 + dy * K), (to.0 - dx * K, to.1))
+                };
+                path.cubic_to(
+                    a.0 as f32,
+                    a.1 as f32,
+                    b.0 as f32,
+                    b.1 as f32,
+                    to.0 as f32,
+                    to.1 as f32,
+                );
+                at = to;
+            }
+            Step::Close => path.close(),
+        }
+    }
+    path.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 22 December 2026, 18:06, a Tuesday.
+    fn at(ms: u64) -> Now {
+        thread_local!(static START: Instant = Instant::now());
+        let wall = jiff::civil::date(2026, 12, 22)
+            .at(18, 6, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap();
+        Now {
+            steady: START.with(|start| *start) + Duration::from_millis(ms),
+            wall: wall
+                .checked_add(jiff::SignedDuration::from_millis(ms as i64))
+                .unwrap(),
+        }
+    }
+
+    fn told(island: &mut Island, interface: &str, name: &str, json: String, now: &Now) {
+        let said = Said::Property(interface.into(), name.into(), json);
+        island.hear(said, now);
+    }
+
+    /// An island whose isled has a little of everything.
+    fn island(settings: Settings) -> Island {
+        let now = at(0);
+        let cosmic = CosmicClock {
+            military: true,
+            seconds: false,
+            first_weekday: 1,
+        };
+        let mut island = Island::new(settings, cosmic, &now);
+        island.hear(Said::Service(true), &now);
+        let ms = now.ms();
+        told(
+            &mut island,
+            "Media1",
+            "NowPlaying",
+            song("Night Drive", ms),
+            &now,
+        );
+        let line = |s: i64, text: &str| format!(r#"{{"time_ms":{},"text":"{text}"}}"#, s * 1000);
+        let lines = [
+            line(60, "The city hums below the wire"),
+            line(66, "And every window holds a fire"),
+            line(
+                72,
+                "We take the long way home tonight, past all the harbour lights",
+            ),
+            line(80, ""),
+            line(84, "Keep the radio low"),
+        ]
+        .join(",");
+        let json = format!(r#"{{"track":"x","status":"synced","lines":[{lines}]}}"#);
+        told(&mut island, "Media1", "Lyrics", json, &now);
+        let todo = r#"[{"id":1,"title":"Water the plants","done":false,"done_at_ms":null},
+            {"id":2,"title":"Send the invoice for November","done":false,"done_at_ms":null},
+            {"id":3,"title":"Book the train","done":false,"done_at_ms":null},
+            {"id":4,"title":"Call home","done":true,"done_at_ms":5}]"#;
+        told(&mut island, "Todo1", "Items", todo.into(), &now);
+        let events = r#"[{"id":1,"title":"Dinner with Mo","date":"2026-12-22","start":"20:00","end":null},
+            {"id":2,"title":"Bin day","date":"2026-12-22","start":null,"end":null},
+            {"id":3,"title":"Dentist","date":"2026-12-29","start":"09:00","end":"09:30"}]"#;
+        told(&mut island, "Calendar1", "Events", events.into(), &now);
+        let system = r#"{"battery":null,"bluetooth":[
+            {"path":"/a","name":"AirBuds Pro","icon":"audio-headset","battery":70},
+            {"path":"/b","name":"MX Mouse","icon":"input-mouse","battery":15},
+            {"path":"/c","name":"Keyboard K3","icon":"input-keyboard","battery":null}]}"#;
+        told(&mut island, "System1", "State", system.into(), &now);
+        island.calls();
+        island
+    }
+
+    fn song(title: &str, ms: i64) -> String {
+        format!(
+            r#"{{"available":true,"identity":"Player","status":"Playing","title":"{title}",
+            "artist":"Lena Vale","album":"Harbour","art_path":null,"length_us":214000000,
+            "position_us":73000000,"sampled_at_ms":{ms},"rate":1.0,"can_go_next":true,
+            "can_go_previous":true,"can_play_pause":true,"can_seek":true,"resting":false}}"#
+        )
+    }
+
+    fn timing(running: bool, ms: i64) -> String {
+        format!(
+            r#"{{"phase":"focus","running":{running},"ends_at_ms":{},"started_at_ms":{ms},
+            "remaining_ms":900000,"duration_ms":1500000,"completed_sessions":1,
+            "sessions_before_long_break":4}}"#,
+            ms + 900_000
+        )
+    }
+
+    /// Draws until the island is at rest, from `ms` on; when that was. `ISLE_PICTURES` keeps the last picture there.
+    fn settle(island: &mut Island, ms: u64, name: &str) -> u64 {
+        let mut at_ms = ms;
+        for _ in 0..400 {
+            let now = at(at_ms);
+            island.tick(&now);
+            let (bounds, next) = island.draw(scale(), &now);
+            assert!(
+                bounds.x >= 0.0 && bounds.right() <= WIDTH,
+                "{name}: {bounds:?}"
+            );
+            assert!(bounds.bottom() <= HEIGHT, "{name}: {bounds:?}");
+            if !next.frame {
+                keep(island, name);
+                return at_ms;
+            }
+            at_ms += 8;
+        }
+        panic!("{name} never comes to rest");
+    }
+
+    /// Small, unless someone looks.
+    fn scale() -> f32 {
+        if std::env::var_os("ISLE_PICTURES").is_some() {
+            2.0
+        } else {
+            0.5
+        }
+    }
+
+    fn keep(island: &Island, name: &str) {
+        let Some(folder) = std::env::var_os("ISLE_PICTURES") else {
+            return;
+        };
+        let (w, h) = ((WIDTH * 2.0) as u32, (HEIGHT * 2.0) as u32);
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        island.put(&mut pixels, w as usize * 4, [0, 0, w, h]);
+        let mut picture = Pixmap::new(w, h).unwrap();
+        picture.fill(tiny_skia::Color::from_rgba8(70, 95, 130, 255));
+        for (to, px) in picture
+            .data_mut()
+            .chunks_exact_mut(4)
+            .zip(pixels.chunks_exact(4))
+        {
+            let rest = 255 - u32::from(px[3]);
+            for (i, from) in [2, 1, 0].into_iter().enumerate() {
+                to[i] = px[from] + (u32::from(to[i]) * rest / 255) as u8;
+            }
+        }
+        let file = std::path::Path::new(&folder).join(format!("{name}.png"));
+        picture.save_png(file).unwrap();
+    }
+
+    fn press(island: &mut Island, wanted: impl Fn(&Action) -> bool, now: &Now) {
+        let target = island.targets.iter().rev().find(|t| wanted(&t.action));
+        let rect = target.expect("nothing to press").rect;
+        island.point(Some((rect.cx(), rect.cy())), now);
+        island.press(Button::Left, now);
+        island.release(now);
+    }
+
+    #[test]
+    fn it_opens_under_the_pointer_and_closes_once_it_leaves() {
+        let mut island = island(Settings::default());
+        let ms = settle(&mut island, 0, "closed");
+        island.point(Some((400.0, 10.0)), &at(ms));
+        island.tick(&at(ms + 119));
+        assert_eq!(island.view(), View::Closed);
+        island.tick(&at(ms + 120));
+        assert_eq!((island.view(), island.page()), (View::Open, Page::Home));
+        assert_eq!(island.keyboard(), Keyboard::Click);
+        let ms = settle(&mut island, ms + 120, "home");
+        island.point(None, &at(ms));
+        island.tick(&at(ms + 299));
+        assert_eq!(island.view(), View::Open);
+        // Back in time: it stays.
+        island.point(Some((400.0, 100.0)), &at(ms + 299));
+        island.tick(&at(ms + 900));
+        assert_eq!(island.view(), View::Open);
+        island.point(None, &at(ms + 900));
+        island.tick(&at(ms + 1200));
+        assert_eq!(island.view(), View::Closed);
+        assert_eq!(island.keyboard(), Keyboard::None);
+    }
+
+    #[test]
+    fn opened_from_the_keyboard_it_stays_until_the_keyboard_goes() {
+        let mut island = island(Settings::default());
+        island.hear(Said::Toggle("timer".into()), &at(0));
+        assert_eq!((island.view(), island.page()), (View::Open, Page::Timer));
+        assert_eq!(island.keyboard(), Keyboard::Now);
+        island.focus(true, &at(10));
+        assert_eq!(island.keyboard(), Keyboard::Click);
+        island.point(Some((400.0, 10.0)), &at(10));
+        island.point(None, &at(20));
+        island.tick(&at(9000));
+        assert_eq!(island.view(), View::Open);
+        // Another page's shortcut turns to it, its own closes.
+        island.hear(Said::Toggle("calendar".into()), &at(9000));
+        assert_eq!(island.page(), Page::Calendar);
+        island.hear(Said::Toggle("calendar".into()), &at(9100));
+        assert_eq!(island.view(), View::Closed);
+        island.hear(Said::Toggle(String::new()), &at(9200));
+        island.focus(true, &at(9210));
+        island.focus(false, &at(9300));
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn every_page_is_drawn_and_answers() {
+        let settings = Settings {
+            devices_page: true,
+            ..Settings::default()
+        };
+        let mut island = island(settings);
+        island.hear(Said::Toggle("home".into()), &at(0));
+        let mut ms = settle(&mut island, 0, "home-devices");
+        for page in [
+            Page::Music,
+            Page::Timer,
+            Page::Reminders,
+            Page::Calendar,
+            Page::Devices,
+        ] {
+            press(&mut island, |a| *a == Action::Show(page), &at(ms));
+            assert_eq!(island.page(), page);
+            ms = settle(&mut island, ms, page.id());
+        }
+        press(&mut island, |a| *a == Action::Show(Page::Music), &at(ms));
+        ms = settle(&mut island, ms, "music-again");
+        press(&mut island, |a| *a == Action::Lyrics, &at(ms));
+        ms = settle(&mut island, ms + 2000, "lyrics");
+        island.calls();
+        press(
+            &mut island,
+            |a| matches!(a, Action::Call(call) if call.method == "PlayPause"),
+            &at(ms),
+        );
+        assert_eq!(island.calls()[0].method, "PlayPause");
+        press(&mut island, |a| matches!(a, Action::Seek(..)), &at(ms));
+        let calls = island.calls();
+        let Body::Number(us) = calls[0].body else {
+            panic!("{calls:?}")
+        };
+        // Pressed in the middle of the track.
+        assert!((us - 107_000_000).abs() < 1_500_000, "{us}");
+    }
+
+    #[test]
+    fn a_reminder_and_an_event_are_written() {
+        let mut island = island(Settings::default());
+        island.hear(Said::Toggle("todo".into()), &at(0));
+        island.focus(true, &at(0));
+        let ms = settle(&mut island, 0, "todo-keyboard");
+        for letter in ["M", "i", "l", "k"] {
+            island.key(Key::Typed(letter.into()), &at(ms));
+        }
+        settle(&mut island, ms, "todo-typing");
+        island.calls();
+        island.key(Key::Enter, &at(ms));
+        let add = Body::Text("Milk".into());
+        assert_eq!(island.calls()[0].body, add);
+        // Esc stops the typing first, then closes.
+        island.key(Key::Escape, &at(ms));
+        assert_eq!(island.view(), View::Open);
+        island.key(Key::Page(true), &at(ms));
+        assert_eq!(island.page(), Page::Calendar);
+        let ms = settle(&mut island, ms, "calendar-keyboard");
+        let day = jiff::civil::date(2026, 12, 29);
+        press(&mut island, |a| *a == Action::Day(day), &at(ms));
+        settle(&mut island, ms, "calendar-day");
+        island.calls();
+        island.key(Key::Typed("Gym at 7pm".into()), &at(ms));
+        island.key(Key::Enter, &at(ms));
+        let add = Body::Texts("2026-12-29".into(), "Gym at 7pm".into());
+        assert_eq!(island.calls()[0].body, add);
+        island.key(Key::Escape, &at(ms));
+        island.key(Key::Escape, &at(ms));
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn a_ticked_reminder_lingers() {
+        let mut island = island(Settings::default());
+        island.hear(Said::Toggle("todo".into()), &at(0));
+        let ms = settle(&mut island, 0, "todo-before");
+        press(&mut island, |a| *a == Action::Tick(1, true), &at(ms));
+        assert_eq!(island.calls().last().unwrap().body, Body::IdFlag(1, true));
+        let done = r#"[{"id":1,"title":"Water the plants","done":true,"done_at_ms":9}]"#;
+        told(&mut island, "Todo1", "Items", done.into(), &at(ms));
+        settle(&mut island, ms, "todo-ticked");
+        let ticks = |island: &Island| {
+            island
+                .targets
+                .iter()
+                .filter(|t| matches!(t.action, Action::Tick(..)))
+                .count()
+        };
+        assert_eq!(ticks(&island), 1);
+        settle(&mut island, ms + 900, "todo-gone");
+        assert_eq!(ticks(&island), 0);
+    }
+
+    #[test]
+    fn alerts_come_one_at_a_time_and_wait_while_it_is_open() {
+        let mut island = island(Settings::default());
+        let power = r#"{"kind":"power","plugged":true,"percent":76}"#;
+        let buds = r#"{"kind":"bluetooth","connected":true,
+            "device":{"path":"/a","name":"AirBuds Pro","icon":"audio-headset","battery":70}}"#;
+        island.hear(Said::System(power.into()), &at(0));
+        island.hear(Said::System(buds.into()), &at(0));
+        assert_eq!(island.view(), View::Alert);
+        settle(&mut island, 0, "alert-power");
+        island.tick(&at(2600));
+        assert_eq!(island.view(), View::Alert);
+        settle(&mut island, 2600, "alert-buds");
+        island.tick(&at(5300));
+        assert_eq!(island.view(), View::Closed);
+
+        island.hear(Said::Toggle("home".into()), &at(6000));
+        island.hear(Said::System(power.into()), &at(6100));
+        assert_eq!(island.view(), View::Open);
+        island.hear(Said::Toggle(String::new()), &at(7000));
+        assert_eq!(island.view(), View::Alert);
+        // The pointer holds it, and opens the island; the alert is over then.
+        island.point(Some((400.0, 20.0)), &at(7100));
+        island.tick(&at(7220));
+        assert_eq!(island.view(), View::Open);
+        island.point(None, &at(7300));
+        island.tick(&at(7700));
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn being_offline_is_taken_back() {
+        let mut island = island(Settings::default());
+        island.hear(
+            Said::System(r#"{"kind":"network","connected":false}"#.into()),
+            &at(0),
+        );
+        assert_eq!(island.view(), View::Alert);
+        settle(&mut island, 0, "alert-offline");
+        island.hear(
+            Said::System(r#"{"kind":"network","connected":true}"#.into()),
+            &at(900),
+        );
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn a_new_song_is_said_and_the_first_is_not() {
+        let mut island = island(Settings::default());
+        island.tick(&at(1000));
+        assert_eq!(island.view(), View::Closed);
+        told(
+            &mut island,
+            "Media1",
+            "NowPlaying",
+            song("Low Tide", at(1000).ms()),
+            &at(1000),
+        );
+        island.tick(&at(1399));
+        assert_eq!(island.view(), View::Closed);
+        island.tick(&at(1400));
+        assert_eq!(island.view(), View::Alert);
+        settle(&mut island, 1400, "alert-song");
+    }
+
+    #[test]
+    fn the_timer_s_end_offers_what_comes_next() {
+        let mut island = island(Settings::default());
+        told(
+            &mut island,
+            "Pomodoro1",
+            "State",
+            timing(true, at(0).ms()),
+            &at(0),
+        );
+        settle(&mut island, 0, "closed-timer");
+        let ended = r#"{"phase":"short_break","running":false,"ends_at_ms":null,"started_at_ms":null,
+            "remaining_ms":300000,"duration_ms":300000,"completed_sessions":2,
+            "sessions_before_long_break":4}"#;
+        // The signal may come before the state that goes with it.
+        island.hear(
+            Said::PhaseFinished("focus".into(), "short_break".into()),
+            &at(100),
+        );
+        assert_eq!(island.view(), View::Closed);
+        told(&mut island, "Pomodoro1", "State", ended.into(), &at(110));
+        assert_eq!(island.view(), View::Alert);
+        assert!(island.chimes());
+        let ms = settle(&mut island, 110, "alert-timer");
+        island.calls();
+        press(&mut island, |a| matches!(a, Action::Call(_)), &at(ms));
+        assert_eq!(island.calls()[0].method, "Start");
+        assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn a_reminder_waits_for_someone_to_see_it() {
+        let mut island = island(Settings::default());
+        let due = at(5000).ms();
+        let json = format!(r#"[{{"id":7,"text":"Take the bread out","due_ms":{due}}}]"#);
+        told(&mut island, "Reminders1", "Items", json, &at(0));
+        island.rest(true, &at(1000));
+        let (_, next) = island.draw(1.0, &at(1000));
+        assert!(next.at.unwrap() <= at(5000).steady);
+        island.tick(&at(5000));
+        assert_eq!(island.view(), View::Alert);
+        island.tick(&at(500_000));
+        assert_eq!(island.view(), View::Alert);
+        island.calls();
+        settle(&mut island, 500_000, "alert-reminder");
+        island.rest(false, &at(501_000));
+        island.tick(&at(509_000));
+        assert_eq!(island.view(), View::Closed);
+        assert_eq!(island.calls()[0].method, "Dismiss");
+    }
+
+    #[test]
+    fn an_event_is_said_before_it_starts() {
+        let mut island = island(Settings::default());
+        let json =
+            r#"[{"id":1,"title":"Standup","date":"2026-12-22","start":"18:15","end":"18:30"}]"#;
+        told(&mut island, "Calendar1", "Events", json.into(), &at(0));
+        island.tick(&at(4 * 60_000 - 1));
+        assert_eq!(island.view(), View::Closed);
+        island.tick(&at(4 * 60_000));
+        assert_eq!(island.view(), View::Alert);
+        settle(&mut island, 4 * 60_000, "alert-event");
+    }
+
+    #[test]
+    fn at_rest_it_draws_only_as_the_clock_ticks() {
+        let mut island = Island::new(Settings::default(), CosmicClock::load(), &at(0));
+        island.cosmic.seconds = false;
+        island.hear(Said::Service(true), &at(0));
+        let ms = settle(&mut island, 0, "clock");
+        let (_, next) = island.draw(1.0, &at(ms));
+        let wait = next.at.unwrap() - at(ms).steady;
+        assert!(wait > Duration::from_secs(55), "{wait:?}");
+    }
+
+    #[test]
+    fn the_pill_is_drawn_free_of_the_edge() {
+        let settings = Settings {
+            island_shape: Shape::Pill,
+            ..Settings::default()
+        };
+        let mut island = island(settings);
+        settle(&mut island, 0, "pill");
+        let (bounds, _) = island.draw(1.0, &at(9000));
+        assert_eq!((bounds.y, bounds.h), (3.0, 28.0));
+        island.hear(Said::Toggle("music".into()), &at(9000));
+        settle(&mut island, 9000, "pill-music");
+    }
+
+    #[test]
+    fn without_motion_it_is_there_at_once() {
+        let settings = Settings {
+            reduce_motion: true,
+            ..Settings::default()
+        };
+        let mut island = island(settings);
+        island.hear(Said::Toggle("music".into()), &at(0));
+        let (bounds, next) = island.draw(1.0, &at(0));
+        assert!(!next.frame);
+        assert_eq!(bounds.w, OPEN_WIDTH + 2.0 * NOTCH_OPEN.shoulder);
+    }
+}

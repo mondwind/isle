@@ -6,6 +6,12 @@ All notable changes to Isle are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The island on COSMIC** (`scripts/install-cosmic.sh`): the notch or the pill over COSMIC's panel, with Home, Music and
+  lyrics, Timer, Reminders, Calendar and Devices, and alerts for power, the network, Bluetooth, new songs, the timer,
+  reminders and events. It is a first version; what it lacks is in `docs/platforms.md`.
+
 ## [1.9.1] - 2026-12-22
 
 A release for stability: the island no longer stutters beside Blur My Shell, shows the volume and brightness on GNOME's

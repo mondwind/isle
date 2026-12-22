@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zickrian
+
+//! What isled says, as `docs/dbus-api.md` describes it. Nothing here is worked out by the island: it only reads.
+
+use isle_core::lrc::LyricLine;
+use isle_core::pomodoro::{PomodoroConfig, PomodoroView};
+use isle_core::todo::TodoItem;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+/// `Media1.NowPlaying`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct NowPlaying {
+    pub available: bool,
+    pub identity: String,
+    pub status: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub art_path: Option<String>,
+    pub length_us: i64,
+    pub position_us: i64,
+    pub sampled_at_ms: i64,
+    pub rate: f64,
+    pub can_go_next: bool,
+    pub can_go_previous: bool,
+    pub can_play_pause: bool,
+    pub can_seek: bool,
+    pub resting: bool,
+}
+
+impl NowPlaying {
+    pub fn playing(&self) -> bool {
+        self.available && self.status == "Playing"
+    }
+
+    /// Whether the closed island shows it: until its player closes, a browser's until it is over.
+    pub fn shows(&self) -> bool {
+        self.available && !self.resting && !self.title.is_empty()
+    }
+
+    /// Where the song is at `now_ms` (µs), counted on from isled's last sample while it plays.
+    pub fn position_at(&self, now_ms: i64) -> i64 {
+        let gone = if self.playing() {
+            ((now_ms - self.sampled_at_ms).max(0) as f64 * 1000.0 * self.rate) as i64
+        } else {
+            0
+        };
+        let at = self.position_us.saturating_add(gone).max(0);
+        if self.length_us > 0 {
+            at.min(self.length_us)
+        } else {
+            at
+        }
+    }
+
+    /// The artist, and the album or the app it plays in.
+    pub fn subtitle(&self) -> String {
+        let from = if self.album.is_empty() {
+            &self.identity
+        } else {
+            &self.album
+        };
+        match (self.artist.is_empty(), from.is_empty()) {
+            (false, false) => format!("{} \u{2014} {from}", self.artist),
+            (false, true) => self.artist.clone(),
+            _ => from.clone(),
+        }
+    }
+}
+
+/// `Media1.Lyrics`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Lyrics {
+    pub status: String,
+    pub lines: Vec<LyricLine>,
+}
+
+impl Lyrics {
+    /// The line being sung at `ms`; none before the first.
+    pub fn line_at(&self, ms: i64) -> Option<usize> {
+        self.lines
+            .partition_point(|line| line.time_ms <= ms)
+            .checked_sub(1)
+    }
+
+    /// How long from `ms` until the next line starts.
+    pub fn until_next(&self, ms: i64) -> Option<i64> {
+        let next = self.lines.partition_point(|line| line.time_ms <= ms);
+        self.lines.get(next).map(|line| line.time_ms - ms)
+    }
+}
+
+/// `Calendar1.Events`: Isle's own.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Event {
+    pub id: u64,
+    pub title: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// `HH:MM`; none: all day.
+    pub start: Option<String>,
+    pub end: Option<String>,
+}
+
+/// `Reminders1.Items`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Reminder {
+    pub id: u64,
+    pub text: String,
+    pub due_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Battery {
+    pub percent: f64,
+    pub plugged: bool,
+    pub charging: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Device {
+    pub path: String,
+    pub name: String,
+    pub icon: String,
+    pub battery: Option<f64>,
+}
+
+/// `System1.State`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct System {
+    pub battery: Option<Battery>,
+    pub bluetooth: Vec<Device>,
+}
+
+/// `System1.Event`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SystemEvent {
+    Power {
+        plugged: bool,
+        percent: f64,
+    },
+    BatteryLow {
+        percent: f64,
+    },
+    BatteryFull,
+    Network {
+        connected: bool,
+    },
+    Bluetooth {
+        connected: bool,
+        device: Device,
+    },
+    BluetoothLow {
+        device: Device,
+    },
+    /// One a newer isled sends.
+    #[serde(other)]
+    Unknown,
+}
+
+/// All of it.
+#[derive(Debug, Clone, Default)]
+pub struct Model {
+    /// Whether isled is there.
+    pub service: bool,
+    pub playing: NowPlaying,
+    pub lyrics: Lyrics,
+    pub timer: Option<PomodoroView>,
+    pub timer_config: PomodoroConfig,
+    pub todo: Vec<TodoItem>,
+    pub events: Vec<Event>,
+    pub reminders: Vec<Reminder>,
+    pub system: System,
+}
+
+impl Model {
+    /// Takes in property `name` of isled's `interface` (its last part), as JSON; whether anything changed. One that
+    /// can't be read is said in the log and leaves what was there.
+    pub fn take(&mut self, interface: &str, name: &str, json: &str) -> bool {
+        match (interface, name) {
+            ("Media1", "NowPlaying") => read(json, &mut self.playing),
+            ("Media1", "Lyrics") => read(json, &mut self.lyrics),
+            ("Pomodoro1", "State") => read(json, &mut self.timer),
+            ("Pomodoro1", "Config") => read(json, &mut self.timer_config),
+            ("Todo1", "Items") => read(json, &mut self.todo),
+            ("Calendar1", "Events") => read(json, &mut self.events),
+            ("Reminders1", "Items") => read(json, &mut self.reminders),
+            ("System1", "State") => read(json, &mut self.system),
+            _ => false,
+        }
+    }
+}
+
+fn read<T: DeserializeOwned + PartialEq>(json: &str, into: &mut T) -> bool {
+    match serde_json::from_str::<T>(json) {
+        Ok(new) if new != *into => {
+            *into = new;
+            true
+        }
+        Ok(_) => false,
+        Err(err) => {
+            log::warn!("isled said something Isle can't read: {err}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song() -> NowPlaying {
+        NowPlaying {
+            available: true,
+            status: "Playing".into(),
+            title: "Song".into(),
+            length_us: 200_000_000,
+            position_us: 10_000_000,
+            sampled_at_ms: 1000,
+            rate: 1.0,
+            ..NowPlaying::default()
+        }
+    }
+
+    #[test]
+    fn the_song_moves_on_from_its_last_sample() {
+        let mut song = song();
+        assert_eq!(song.position_at(3000), 12_000_000);
+        // A clock set back never takes the song back, and it stops at its end.
+        assert_eq!(song.position_at(0), 10_000_000);
+        assert_eq!(song.position_at(10_000_000), 200_000_000);
+        song.status = "Paused".into();
+        assert_eq!(song.position_at(3000), 10_000_000);
+    }
+
+    #[test]
+    fn the_line_sung_is_the_last_one_started() {
+        let line = |time_ms| LyricLine {
+            time_ms,
+            text: String::new(),
+        };
+        let lyrics = Lyrics {
+            status: "synced".into(),
+            lines: vec![line(1000), line(2000)],
+        };
+        assert_eq!(lyrics.line_at(500), None);
+        assert_eq!(lyrics.line_at(1000), Some(0));
+        assert_eq!(lyrics.line_at(9000), Some(1));
+        assert_eq!(lyrics.until_next(1500), Some(500));
+        assert_eq!(lyrics.until_next(2000), None);
+    }
+
+    #[test]
+    fn isled_s_words_are_read_and_a_mistake_changes_nothing() {
+        let mut model = Model::default();
+        // As isled sends them, with keys the island has no use for.
+        assert!(model.take(
+            "Pomodoro1",
+            "State",
+            r#"{"phase":"focus","running":true,"ends_at_ms":5,"started_at_ms":1,"remaining_ms":4,
+               "duration_ms":9,"completed_sessions":0,"sessions_before_long_break":4,
+               "today_sessions":1,"today_focus_ms":7}"#
+        ));
+        assert!(model.timer.as_ref().unwrap().running);
+        assert!(model.take(
+            "System1",
+            "State",
+            r#"{"battery":null,"network":{"connected":true,"connection":"wifi","name":"x"},
+               "bluetooth":[{"path":"/a","name":"Buds","icon":"audio-headset","battery":70}],
+               "camera_in_use":false}"#
+        ));
+        assert_eq!(model.system.bluetooth[0].battery, Some(70.0));
+        assert!(!model.take("System1", "State", "{"));
+        assert_eq!(model.system.bluetooth.len(), 1);
+    }
+
+    #[test]
+    fn an_event_of_a_newer_isled_is_no_mistake() {
+        let event: SystemEvent = serde_json::from_str(r#"{"kind":"thunder","loud":true}"#).unwrap();
+        assert_eq!(event, SystemEvent::Unknown);
+        let event: SystemEvent =
+            serde_json::from_str(r#"{"kind":"power","plugged":true,"percent":76}"#).unwrap();
+        assert_eq!(
+            event,
+            SystemEvent::Power {
+                plugged: true,
+                percent: 76.0
+            }
+        );
+    }
+}

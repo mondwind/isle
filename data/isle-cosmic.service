@@ -1,0 +1,20 @@
+[Unit]
+Description=Isle's island on COSMIC
+Documentation=file://%h/.local/share/doc/isle/README.md
+# COSMIC's session alone: under GNOME the extension is the island.
+PartOf=cosmic-session.target
+After=cosmic-session.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=@BINDIR@/isle-cosmic
+Restart=on-failure
+# As isled: 2 s after a crash at first, growing to one try a minute while it keeps crashing.
+RestartSec=2
+RestartSteps=8
+RestartMaxDelaySec=60
+NoNewPrivileges=yes
+Environment=MALLOC_ARENA_MAX=2
+
+[Install]
+WantedBy=cosmic-session.target
