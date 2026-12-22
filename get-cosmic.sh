@@ -13,6 +13,16 @@ CURL=(curl -fsSL --retry 4 --retry-delay 3 --retry-max-time 120)
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 fail() { printf 'Isle: %s\n' "$*" >&2; exit 1; }
 
+# The newest package's address: the latest release's, or, while there are only pre-releases, the newest of those.
+find_package() {
+    local url="https://github.com/$REPO/releases/latest/download/$NAME.tar.gz"
+    if ! "${CURL[@]}" -I "$url" -o /dev/null 2>/dev/null; then
+        url="$("${CURL[@]}" "https://api.github.com/repos/$REPO/releases?per_page=30" |
+            grep -oE "\"browser_download_url\": *\"[^\"]*/$NAME\.tar\.gz\"" | head -n1 | cut -d'"' -f4)" || return 1
+    fi
+    printf '%s\n' "$url"
+}
+
 main() {
     [ "$(id -u)" -ne 0 ] || fail "run this as yourself, without sudo; Isle installs to your own home folder."
     command -v cosmic-comp >/dev/null || fail "COSMIC was not found; for GNOME, see github.com/$REPO."
@@ -27,7 +37,7 @@ main() {
         cp "$ISLE_PACKAGE" "$WORK/$NAME.tar.gz"
     else
         say "Downloading Isle"
-        url="https://github.com/$REPO/releases/latest/download/$NAME.tar.gz"
+        url="$(find_package)" || fail "no ready-built Isle for $(uname -m) was found at github.com/$REPO; nothing was changed."
         for file in "" .sha256; do
             "${CURL[@]}" "$url$file" -o "$WORK/$NAME.tar.gz$file" ||
                 fail "no ready-built Isle for $(uname -m) could be downloaded from github.com/$REPO; nothing was changed."

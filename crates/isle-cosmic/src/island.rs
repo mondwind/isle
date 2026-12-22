@@ -1844,8 +1844,10 @@ mod tests {
         picture.fill(tiny_skia::Color::from_rgba8(70, 95, 130, 255));
         for (to, px) in picture
             .data_mut()
-            .chunks_exact_mut(4)
-            .zip(pixels.chunks_exact(4))
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(pixels.as_chunks::<4>().0)
         {
             let rest = 255 - u32::from(px[3]);
             for (i, from) in [2, 1, 0].into_iter().enumerate() {
