@@ -1648,13 +1648,11 @@ impl Island {
         if stirs || left {
             self.peeks = false;
         }
-        if (came && !self.peeks) || stirs {
-            if !self.stands_open() && self.settings.open_on == OpenOn::Hover {
-                let held = self.alert.as_ref().is_some_and(|s| s.alert.holds());
-                if !held {
-                    self.opens =
-                        Some(now.steady + Duration::from_millis(self.settings.hover_delay));
-                }
+        let rests = (came && !self.peeks) || stirs;
+        if rests && !self.stands_open() && self.settings.open_on == OpenOn::Hover {
+            let held = self.alert.as_ref().is_some_and(|s| s.alert.holds());
+            if !held {
+                self.opens = Some(now.steady + Duration::from_millis(self.settings.hover_delay));
             }
         }
         if came

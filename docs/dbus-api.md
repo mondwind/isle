@@ -417,4 +417,5 @@ Not `isled`'s: the island on COSMIC (`isle-cosmic`) owns `io.github.zickrian.isl
 
 | Member | Type | Meaning |
 |---|---|---|
-| `Toggle(s page)` | | Opens the island on `page` (`home`, `music`, `notifications`, `timer`, `todo`, `shelf`, `clipboard`, `files`, `calendar`, `apps`, `usage`, `devices`, or `""` for the usual one) with the keyboard in it; open there already, closes it; on another page, turns to it. `isle-cosmic --open [page]` calls it. |
+| `Toggle(s page)` | | Opens the island on `page` (`home`, `music`, `notifications`, `timer`, `todo`, `shelf`, `clipboard`, `files`, `calendar`, `apps`, `usage`, `system`, `devices`, or `""` for the usual one) with the keyboard in it; open there already, closes it; on another page, turns to it. `assistant` opens the assistant instead, listening, or closes it. `isle-cosmic --open [page]` calls it. |
+| `Settings()` | | Opens Isle's settings, or brings them to the front. `isle-cosmic --settings` calls it. |

@@ -44,8 +44,9 @@ Without an option it shows the island, until the session ends.
 
   --open [PAGE]  opens the island that runs, with the keyboard in it, or closes
                  it when it is open there: home, music, notifications, timer,
-                 reminders, clipboard, files, calendar, apps, devices, usage, or
-                 assistant, which listens then. For a shortcut in COSMIC Settings.
+                 reminders, clipboard, files, calendar, apps, devices, usage,
+                 system, or assistant, which listens then. For a shortcut in COSMIC
+                 Settings.
   --settings     opens Isle's settings
   --setup        sets it up for you: makes room for it in COSMIC's panel, shows
                  notifications in it, opens it with Super+N and the assistant with

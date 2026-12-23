@@ -287,24 +287,31 @@ and the output of `gnome-shell --version`.
 
 ## On the COSMIC desktop
 
-A first version, for COSMIC 1 on a 64-bit Intel or AMD PC, whatever the
+For COSMIC 1 on a 64-bit Intel or AMD PC, whatever the
 distribution. No root, nothing to compile:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mondwind/isle/cosmic/get-cosmic.sh | bash
 ```
 
-The island is there at once. Setting it up changes three of your COSMIC
+The island is there at once. Setting it up changes a few of your COSMIC
 settings, and says so: COSMIC's clock leaves the middle of the panel, where the
-island shows its own; notifications pop up in the island; and Super+N opens it,
-unless you use Super+N for something else. The same command updates it, and
+island shows its own; notifications pop up in the island; and Super+N opens it
+and Super+Shift+N the assistant, unless you use those for something else. The same command updates it, and
 leaves these settings as you have them by then.
 
-- `~/.local/bin/isle-cosmic --undo` turns Isle off and puts the three settings
+- Isle's own settings open from the island's gear, or from your apps as "Isle
+  Settings".
+- `~/.local/bin/isle-setup-voice` gets speech recognition for the assistant,
+  which then listens on this computer; without it you type to it. Its Set up
+  button does the same.
+- `~/.local/bin/isle-cosmic --undo` turns Isle off and puts COSMIC's settings
   back; `--setup` brings it back.
 - `~/.local/bin/isle-cosmic-uninstall` does the same and removes Isle. Your
   reminders and events stay.
 
 From source, with Rust 1.89 or newer and libxkbcommon's development files:
-`scripts/install-cosmic.sh`. What it has and hasn't yet is in
+`scripts/install-cosmic.sh`. With CMake, a C++ compiler and libclang it builds
+speech recognition too (on the graphics card, with Vulkan's development files
+and glslc). What it has and hasn't is in
 [platforms.md](platforms.md#cosmic).

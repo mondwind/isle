@@ -1,7 +1,7 @@
 # Isle on each system
 
 How Isle is laid out for the systems it runs on, how a release is made for them, and how each finds its updates.
-GNOME is the first; Windows is the second; COSMIC has its first pages; KDE comes after, and takes its place here
+GNOME is the first; Windows is the second; COSMIC is the third; KDE comes after, and takes its place here
 without anything above it moving.
 
 ## The parts
@@ -338,19 +338,22 @@ runs `isle-cosmic --setup`.
 
 - **Setting it up** is one command, `isle-cosmic --setup`, which the installer runs, and it needs no root: in the user's
   own COSMIC settings the clock leaves the middle of the panel (only there, and only where the panel is at the top),
-  `max_notifications` becomes 0, and Super+N opens the island unless it is taken; then the services are turned on. What
+  `max_notifications` becomes 0, Super+N opens the island and Super+Shift+N the assistant, unless they are taken; then the services are turned on. What
   the settings were is kept in `~/.local/share/isle/cosmic-setup.json`, and `isle-cosmic --undo` puts them back: exactly,
   or, where the user changed one since, taking only Isle's part out. Run again it changes no setting, so an update
   doesn't undo what the user made of them. COSMIC follows its settings' files, so both show at once.
 
-- **What it has.** The closed island (clock, cover and bars, timer), Home and its cards, Music with lyrics,
+- **What it has.** The closed island (clock, cover and bars, timer, a call), Home and its cards, Call, Music with lyrics,
   Notifications, Timer, Reminders, the Shelf (clipboard history, files, sharing with a phone), Calendar (Isle's own
-  events), Apps, Usage and Devices; alerts for the volume, the brightness, notifications, power, a low battery, a lost
-  network, Bluetooth, a new song, the timer, reminders, events, AI limits and phones; the notch and the pill, in black.
-- **What it hasn't yet.** Calls, agents and the assistant, Glass, a settings window, and input methods.
+  events), Apps, Usage, System and Devices; the assistant; Claude Code's and Codex's questions; alerts for the volume,
+  the brightness, notifications, power, a low battery, a lost network, Bluetooth, a new song, the timer, reminders,
+  events, AI limits, agents and phones; the notch and the pill, in black or glass; and its own Settings window.
+- **What it hasn't.** GNOME's own (its top bar and dock, Super+V, GNOME Calendar's accounts and World Clocks, Quick
+  Settings), the large size, the tab a hidden island rests as, and the push that has it back over a fullscreen app.
+  COSMIC tells no program that the screen is shared, lets none place another's window, and has no Night Light.
 - **Its window.** One layer-shell surface the size of the open island, see-through round it and never resized, so
   nothing is laid out while the island moves; only the island takes the pointer. It is on the `top` layer: over the
-  panel, under a fullscreen app. Of two surfaces on a layer the later is on top, so when a panel comes after the island
+  panel, under a fullscreen app (on `overlay`, over it, while an alert shows with `alerts-over-fullscreen` on). Of two surfaces on a layer the later is on top, so when a panel comes after the island
   (COSMIC tells with `zcosmic_overlap_notify_v1`) the island makes its surface anew.
 - **Displays.** COSMIC knows no main display, so the island is where COSMIC's panel is (every display, unless Settings →
   Desktop → Panel says otherwise): with `"island-monitor": "primary"`, the default. `"all"` is every display whatever the
@@ -375,17 +378,42 @@ runs `isle-cosmic --setup`.
 - **The volume and the brightness** come from COSMIC's settings daemon as they change: the sound's changes on its socket
   (`com.system76.CosmicSettings.Audio`, COSMIC 1.10), the brightness on the session bus. COSMIC's own indicator at the
   bottom of the display has no switch, so it shows too; `"replace-osd": false` leaves them to it alone.
-- **Out of sight**, under a fullscreen app (no display takes the island's frames), alerts wait and a level is dropped.
+- **Out of sight**, under a fullscreen app (no display takes the island's frames), alerts wait and a level is dropped,
+  and an agent asks in its terminal. With `alerts-over-fullscreen` on they come over it, and only they.
+- **Auto-hide** (`auto-hide`: `off`, `always` or `windows`) draws the closed island up into the screen's edge
+  `auto-hide-delay` seconds after the pointer left it. A window under it is one whose top comes within 12 px of the
+  panel, COSMIC's gap included, or without a panel under the island itself; COSMIC tells where it is with
+  `zcosmic_overlap_notify_v1`. Hidden, it takes the pointer over the panel's height, or 2 px without one.
+- **Do Not Disturb during a focus session** (`focus-dnd`) is COSMIC's own, turned on as the session starts and off as
+  it ends. On already, or turned off meanwhile, it is left as it is. Whose it is is kept in
+  `~/.local/state/isle/cosmic-focus`.
+- **Two looks**, as on Windows: Black and Glass. The glass is drawn by the island and what is behind it blurred by COSMIC
+  (`ext-background-effect-v1`, as strongly as COSMIC's own frosted windows are), only where the island is. That blur
+  can't hold a light backdrop darker as GNOME's does, so the smoke over it is thicker (60% to 90%, by `glass-tint`).
+  Where COSMIC doesn't blur, there is no Glass to choose and the island stays black.
+- **Calls** are found by who records from a microphone, told by PipeWire's PulseAudio socket; which app, by its name
+  or its window's. Mute is the microphone's own. The call's window on its page is COSMIC's picture of it
+  (`ext-image-copy-capture`), taken only while the page shows.
+- **Privacy dots** show for the microphone and the camera; sharing the screen has none.
+- **Agents** (Claude Code, Codex) reach the island through `isled` as on GNOME. The terminal an agent runs in is told
+  from others by its window's title or its program's name, and brought to the front.
+- **The assistant** is `isled`'s, as on GNOME: Super+Shift+N opens it listening, once `isle-setup-voice` has got speech
+  recognition; without it, or with a field clicked, it is typed to. It opens, closes and tidies windows, works the
+  volume, the brightness, dark mode and Do Not Disturb, and runs a command only once it is allowed. Asked to place a
+  window or for Night Light it says that COSMIC has no way.
+- **System** is read by the island itself, from `/proc`, `/sys` and NVIDIA's `nvidia-smi`, only while its page or its
+  card on Home shows.
+- **Input methods** write in the island's fields as in any app's (`text-input-v3`), what is composed underlined.
 - **The keyboard.** The app in front keeps it until a field is clicked, or the island is opened with
   `isle-cosmic --open [page]`, which Super+N runs. Opened so it stays until Esc, the shortcut
   again, or a click elsewhere. COSMIC leaves the keyboard with a layer that no longer asks for it, so the island hands
   it back to the window in front itself.
 - **The clock** is written as COSMIC's own is set (Settings → Time & Language), and the week starts on its day. COSMIC's
   clock applet is in the middle of the panel, under the island, so setting Isle up takes it out.
-- **Settings** are GNOME's by the same names, in `~/.config/isle/cosmic.json`, read as the island is reached for. For
-  example `{"island-shape": "pill", "open-on": "click", "devices-page": true}`. It knows `island-shape`, `island-monitor`, `open-on`,
-  `hover-delay`, `island-motion-ms`, `clock-date`, `clock-format`, `clock-meridiem`, `lyrics-online`, `lyrics-netease`,
-  `album-covers`, `track-peek`, `chimes`, `replace-osd`, `notification-seconds`, `alert-power`, `alert-network`, `alert-bluetooth`, `alert-bluetooth-battery`,
-  `event-alerts`, `event-alert-minutes`, `devices-page`, `hidden-pages`, `home-cards`, `clipboard-history` and `clipboard-ignored-apps`, and `reduce-motion` of its own.
+- **Settings** open from the island's gear, from the apps ("Isle Settings") or with `isle-cosmic --settings`: a window the
+  island draws itself, in COSMIC's colours and style. They are GNOME's by the same names, in
+  `~/.config/isle/cosmic.json`, where only what differs from Isle's own is written and a key Isle doesn't know is left
+  alone; read as the island is reached for, so the file can be edited by hand. `crates/isle-cosmic/src/settings.rs`
+  lists them all, with `reduce-motion` of its own.
 - **At rest** it wakes once a minute, for the clock. The bars move while music plays, someone is at the computer and
   nothing is fullscreen.

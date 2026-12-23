@@ -412,7 +412,7 @@ extension only draws, and the rest lives in Rust behind a D-Bus API. On Windows,
 | `crates/isle-shelf` | The files tray's drag-and-drop window |
 | `crates/isle-whisper` | Speech recognition: whisper.cpp, through Vulkan or on the processor |
 | `crates/isle-windows` | Isle for Windows, drawn by Windows' own compositor |
-| `crates/isle-cosmic` | The island on the COSMIC desktop (first pages; see [install.md](docs/install.md#on-the-cosmic-desktop)) |
+| `crates/isle-cosmic` | The island on the COSMIC desktop (see [install.md](docs/install.md#on-the-cosmic-desktop)) |
 | `gnome-extension` | The GNOME Shell extension |
 | `tests/extension` | Tests of the extension's GNOME-free parts |
 | `data` | systemd and D-Bus activation files, and the Inter typeface |
