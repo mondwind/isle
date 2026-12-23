@@ -2217,10 +2217,11 @@ impl Island {
         let wanted = Wanted::of(&self.settings);
         let page = self.ui.page;
         let shows = self.view() == View::Open
-            && self.settings.system_enabled
             && wanted.any()
+            // Asked for by name it opens without its tab too.
             && (page == Page::System
                 || page == Page::Home
+                    && self.settings.system_enabled
                     && home::cards(&self.settings, &self.model).contains(&Page::System));
         if !shows {
             self.samples = Samples::default();

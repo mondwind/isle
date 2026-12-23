@@ -39,5 +39,6 @@ if [ ! -d "$DATA/gnome-shell/extensions/isle@zickrian.github.io" ]; then
     rm -rf "$DATA/doc/isle"
 fi
 systemctl --user daemon-reload 2>/dev/null || true
+rmdir "${XDG_STATE_HOME:-$HOME/.local/state}/isle" 2>/dev/null || true
 rm -f "$BINDIR/isle-cosmic-uninstall"
 echo "Isle is gone from COSMIC. Your reminders and events are still in $DATA/isle."
