@@ -12,7 +12,8 @@ use anyhow::Context;
 use ron::value::RawValue;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::settings::{NOTIFICATIONS, cosmic, cosmic_folders};
+use crate::focus::Claim;
+use crate::settings::{NOTIFICATIONS, Notices, cosmic, cosmic_folders};
 
 const PANEL: &str = "com.system76.CosmicPanel.Panel";
 const CLOCK: &str = "com.system76.CosmicAppletTime";
@@ -57,6 +58,11 @@ pub fn setup() -> anyhow::Result<()> {
 /// Turns the island off and puts COSMIC's settings back.
 pub fn undo() -> anyhow::Result<()> {
     systemctl(&["disable", "--now", "--quiet", "isle-cosmic.service"]);
+    // Do Not Disturb, turned on for a focus session, would stay.
+    if let (Some(false), _) = Claim::load().step(None, Notices::load().do_not_disturb) {
+        Notices::set_quiet(false)?;
+    }
+    Claim::None.save();
     let done = Desk::of_user()?.undo()?;
     if done.is_empty() {
         println!("Isle had changed nothing in COSMIC's settings.");

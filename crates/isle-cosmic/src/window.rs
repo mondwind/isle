@@ -4,7 +4,7 @@
 //! The island's window on COSMIC: a layer over the panel (wlr-layer-shell), as large as the open island and see-through
 //! round it. Only the island itself takes the pointer; everything beside it goes to what is behind.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
     self, ExtIdleNotificationV1,
 };
@@ -208,6 +209,14 @@ const UNSEEN_AFTER: Duration = Duration::from_millis(400);
 /// COSMIC tells which display is in use within this long, or the island opens where it is.
 const PROBE_FOR: Duration = Duration::from_millis(250);
 
+/// A window this near the panel (px) reaches it, COSMIC's gap between them included; without a panel, one that comes
+/// under the island does. One this far from the middle is beside it.
+const REACHES: i32 = 12;
+const TALL: i32 = 30;
+const BESIDE: i32 = 60;
+/// How deep the screen's edge brings a hidden island back (px): the panel's height, or this without one.
+const EDGE: i32 = 2;
+
 /// The island on one display: its surface and what goes with it.
 struct Surface {
     /// None: COSMIC chose the display.
@@ -215,6 +224,9 @@ struct Surface {
     face: Face,
     /// The panels seen where the island is, by COSMIC's names for them.
     panels: HashSet<String>,
+    /// Where the panels at the top end, and which windows are where, both in the window.
+    ends: HashMap<String, i32>,
+    windows: Vec<(ExtForeignToplevelHandleV1, [i32; 4])>,
     /// A panel came after the island, so over it: the island is to be put back on top.
     raise: bool,
     /// The one this takes the place of, there until this is drawn: the island never blinks.
@@ -245,6 +257,26 @@ struct Surface {
 }
 
 impl Surface {
+    /// Whether a window reaches up to the closed island: maximized, tiled, or moved up there.
+    fn under(&self) -> bool {
+        let panel = self.ends.values().max().copied().unwrap_or(0);
+        let least = (panel + REACHES).max(TALL);
+        let middle = WIDTH as i32 / 2;
+        self.windows
+            .iter()
+            .any(|(_, [x, y, w, _])| *y <= least && *x < middle + BESIDE && x + w > middle - BESIDE)
+    }
+
+    /// Over a fullscreen app, or below it again.
+    fn lift(&mut self, over: bool) {
+        self.face.over = over;
+        let layer = if over { Layer::Overlay } else { Layer::Top };
+        self.layer.set_layer(layer);
+        self.layer.commit();
+        self.waits = false;
+        self.stale = true;
+    }
+
     /// When it is given up as out of sight, if it waits.
     fn unseen(&self) -> Option<Instant> {
         self.waits.then(|| self.since + UNSEEN_AFTER)
@@ -364,6 +396,8 @@ impl Window {
             output,
             face,
             panels: HashSet::new(),
+            ends: HashMap::new(),
+            windows: Vec::new(),
             raise: false,
             before: None,
             stale: true,
@@ -564,7 +598,19 @@ impl Window {
         }
         // Nobody sees what no display takes.
         let unseen = |s: &Surface| s.unseen().is_some_and(|at| at <= now.steady);
-        let covered = !self.surfaces.is_empty() && self.surfaces.iter().all(unseen);
+        // Over a fullscreen app it can still come, for what there is to say.
+        let comes = self.settings.alerts_over_fullscreen && self.windows.fullscreen();
+        let says = self.island.view();
+        for (index, surface) in self.surfaces.iter_mut().enumerate() {
+            let shows = says == View::Alert || (says != View::Closed && index == self.home);
+            if comes && shows && !surface.face.over && unseen(surface) {
+                surface.lift(true);
+            } else if surface.face.over && !shows && surface.face.away(now.steady) {
+                surface.lift(false);
+            }
+        }
+        let gone = |s: &Surface| unseen(s) && (s.face.over || !comes);
+        let covered = !self.surfaces.is_empty() && self.surfaces.iter().all(gone);
         if self.island.cover(covered, &now) {
             self.changed();
         }
@@ -608,6 +654,7 @@ impl Window {
         let itself = index == self.home;
         let surface = &mut self.surfaces[index];
         let scale = surface.scale;
+        surface.face.under = surface.under();
         let (bounds, next) = self.island.draw(&mut surface.face, itself, scale, now);
         // With `frame`, the display's next one draws it on.
         surface.stale = next.frame;
@@ -663,12 +710,18 @@ impl Window {
             Some(viewport) => viewport.set_destination(WIDTH as i32, HEIGHT as i32),
             None => wl.set_buffer_scale(scale as i32),
         }
+        let deep = match (surface.face.tucked(), surface.face.over) {
+            (false, _) => bounds.bottom().ceil() as i32,
+            // The app's own.
+            (true, true) => 0,
+            (true, false) => surface.ends.values().max().copied().unwrap_or(0).max(EDGE),
+        };
         let input = [
             bounds.x.floor() as i32,
             // The very edge too, also over a pill's gap: a pointer thrown to the top reaches it.
             0,
             bounds.right().ceil() as i32,
-            bounds.bottom().ceil() as i32,
+            deep,
         ];
         if surface.input != Some(input)
             && let Ok(region) = Region::new(&self.compositor)
@@ -863,6 +916,14 @@ impl Window {
         match self.which(surface) {
             Some(index) => self.come(index, true),
             None => false,
+        }
+    }
+
+    /// A window closed: COSMIC doesn't say that it left the island.
+    pub fn gone(&mut self, window: &ExtForeignToplevelHandleV1) {
+        for surface in &mut self.surfaces {
+            surface.windows.retain(|(other, _)| other != window);
+            surface.stale |= surface.under() != surface.face.under;
         }
     }
 
@@ -1519,15 +1580,37 @@ impl Dispatch2<ZcosmicOverlapNotificationV1, Window> for Extra {
                 namespace,
                 exclusive,
                 layer: WEnum::Value(WlrLayer::Top),
+                y,
+                width,
+                height,
                 ..
             } if exclusive != 0 || namespace == "Panel" => {
+                // One at a side is taller than wide.
+                if y < height && width > height {
+                    surface.ends.insert(identifier.clone(), y + height);
+                }
                 surface.raise |= surface.panels.insert(identifier);
             }
             Event::LayerLeave { identifier } => {
                 surface.panels.remove(&identifier);
+                surface.ends.remove(&identifier);
             }
-            _ => {}
+            Event::ToplevelEnter {
+                toplevel,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                surface.windows.retain(|(other, _)| *other != toplevel);
+                surface.windows.push((toplevel, [x, y, width, height]));
+            }
+            Event::ToplevelLeave { toplevel } => {
+                surface.windows.retain(|(other, _)| *other != toplevel);
+            }
+            _ => return,
         }
+        surface.stale |= surface.under() != surface.face.under;
     }
 }
 

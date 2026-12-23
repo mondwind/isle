@@ -29,12 +29,13 @@ use crate::canvas::{Art, Canvas, GREEN, ORANGE, RED, Rect, Target, WHITE, figure
 use crate::clipboard::{History, Put};
 use crate::deeds::Deed;
 use crate::files;
+use crate::focus::{self, Claim};
 use crate::model::{Code, Model, Share, SystemEvent};
 use crate::monitor::{self, Wanted};
 use crate::notes::{self, Kept, Rank};
 use crate::pages::shelf::{Flash, Tab};
 use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
-use crate::settings::{CosmicClock, Notices, OpenOn, Settings, Shape, Theme};
+use crate::settings::{AutoHide, CosmicClock, Notices, OpenOn, Settings, Shape, Theme};
 use crate::talk::{Press, Talk};
 use crate::windows::Move;
 
@@ -102,6 +103,9 @@ const PICKED_FOR: Duration = Duration::from_secs(300);
 const ALERT_AFTER: Duration = Duration::from_millis(1500);
 /// A new song waits this long for its own cover.
 const COVER_WAIT: Duration = Duration::from_millis(400);
+/// The island goes up out of sight, and comes back.
+const UP_TIME: Duration = Duration::from_millis(260);
+const DOWN_TIME: Duration = Duration::from_millis(300);
 const SLIDE: f32 = 48.0;
 const SLIDE_TIME: Duration = Duration::from_millis(260);
 /// The music's bars move this often: enough to dance, a third of what a display would ask for.
@@ -387,6 +391,12 @@ pub struct Island {
     /// A phase that ended: its alert waits for isled's word of the next one.
     phase: Option<(String, String)>,
     pointer: Option<(f32, f32)>,
+    /// It is out of sight; and the pointer that brings it back opens it only once it moves on it.
+    tucked: bool,
+    peeks: bool,
+    claim: Claim,
+    /// Keeps whose Do Not Disturb is.
+    claims: fn(Claim),
     targets: Vec<Target<Action>>,
     /// When the pointer's rest opens the island, and when its leaving closes it.
     opens: Option<Instant>,
@@ -454,6 +464,15 @@ pub struct Face {
     views: Views<View>,
     springs: Springs,
     pill: bool,
+    /// How far it is up in the screen's edge, out of sight: 0 to 1, and in px.
+    up: Ease,
+    lift: f32,
+    /// When it goes there.
+    hides: Option<Instant>,
+    /// A window reaches up to it.
+    pub under: bool,
+    /// It is over a fullscreen app, for what there is to say only.
+    pub over: bool,
     layer: Option<Pixmap>,
     mask: Option<Mask>,
 }
@@ -470,9 +489,48 @@ impl Face {
             views: Views::new(View::Closed, now.steady),
             springs: Springs::new(width, look),
             pill,
+            up: Ease::at_rest(0.0, now.steady),
+            lift: 0.0,
+            hides: None,
+            under: false,
+            over: false,
             layer: None,
             mask: None,
         }
+    }
+
+    /// Whether it is out of sight, or on its way there.
+    pub fn tucked(&self) -> bool {
+        self.up.to > 0.0
+    }
+
+    /// Whether it is all the way out of sight.
+    pub fn away(&self, now: Instant) -> bool {
+        self.tucked() && self.up.done(now)
+    }
+
+    /// Out of sight, or back.
+    fn tuck(&mut self, up: bool, still: bool, now: Instant) {
+        let to = if up { 1.0 } else { 0.0 };
+        if self.up.to == to {
+            return;
+        }
+        self.up = if still {
+            Ease::at_rest(to, now)
+        } else {
+            let (length, curve) = if up {
+                (UP_TIME, Curve::InQuad)
+            } else {
+                (DOWN_TIME, Curve::OutCubic)
+            };
+            self.up
+                .towards(to, now, Duration::ZERO, paced(length), curve)
+        };
+    }
+
+    /// From its own place to where it is, `scale` px each.
+    fn place(&self, scale: f32) -> Transform {
+        Transform::from_translate(0.0, -self.lift).post_scale(scale, scale)
     }
 
     /// The light glass catches along its edge, most from the upper left.
@@ -503,7 +561,7 @@ impl Face {
             width: 2.0,
             ..Stroke::default()
         };
-        let at = Transform::from_scale(scale, scale);
+        let at = self.place(scale);
         layer.stroke_path(&path, &paint, &stroke, at, None);
         // A notch has no edge at the screen's.
         if !self.pill {
@@ -621,6 +679,10 @@ impl Island {
             reminded: HashSet::new(),
             phase: None,
             pointer: None,
+            tucked: false,
+            peeks: false,
+            claim: Claim::load(),
+            claims: Claim::save,
             targets: Vec::new(),
             opens: None,
             closes: None,
@@ -669,6 +731,7 @@ impl Island {
         self.voice_set(&before, now);
         if self.model.service {
             self.greet();
+            self.focus_quiet();
             self.switch_agents(&before, now);
         }
     }
@@ -788,7 +851,10 @@ impl Island {
                     self.new_song(&before, now);
                 }
                 match (interface.as_str(), name.as_str()) {
-                    ("Pomodoro1", "State") => self.phase_over(now),
+                    ("Pomodoro1", "State") => {
+                        self.phase_over(now);
+                        self.focus_quiet();
+                    }
                     ("AppUsage1", "GetStats") => self.dress(),
                     ("Clipboard1", "Items") => {
                         self.dress();
@@ -1211,6 +1277,26 @@ impl Island {
         }
     }
 
+    /// Do Not Disturb as the focus session has it.
+    fn focus_quiet(&mut self) {
+        let Some(view) = &self.model.timer else {
+            return;
+        };
+        let session = focus::session(view).filter(|_| self.settings.focus_dnd);
+        if session.is_none() && self.claim == Claim::None {
+            return;
+        }
+        let (does, claim) = self.claim.step(session, (self.quiet)());
+        if claim != self.claim {
+            self.claim = claim;
+            (self.claims)(claim);
+        }
+        if let Some(on) = does {
+            (self.disturb)(on);
+            self.ui.quiet = on;
+        }
+    }
+
     // Alerts.
 
     /// Says `alert` now, or after those before it.
@@ -1555,6 +1641,14 @@ impl Island {
         self.pointer = at;
         if came {
             self.closes = None;
+            self.peeks = self.tucked;
+        }
+        // Brought back from out of sight, it opens once the pointer moves on it.
+        let stirs = self.peeks && !self.tucked && at.is_some();
+        if stirs || left {
+            self.peeks = false;
+        }
+        if (came && !self.peeks) || stirs {
             if !self.stands_open() && self.settings.open_on == OpenOn::Hover {
                 let held = self.alert.as_ref().is_some_and(|s| s.alert.holds());
                 if !held {
@@ -1562,11 +1656,12 @@ impl Island {
                         Some(now.steady + Duration::from_millis(self.settings.hover_delay));
                 }
             }
-            if let Some(shown) = &mut self.alert
-                && let Some(until) = shown.until.take()
-            {
-                shown.left = until.saturating_duration_since(now.steady);
-            }
+        }
+        if came
+            && let Some(shown) = &mut self.alert
+            && let Some(until) = shown.until.take()
+        {
+            shown.left = until.saturating_duration_since(now.steady);
         }
         if left {
             self.opens = None;
@@ -2369,6 +2464,7 @@ impl Island {
             face.views.show(view, view != View::Closed, now.steady);
         }
         face.pill = self.settings.island_shape == Shape::Pill;
+        self.hide(face, view, itself, now);
 
         let (w, h) = (
             (WIDTH * scale).round() as u32,
@@ -2417,6 +2513,9 @@ impl Island {
         self.move_bot(now);
         let moves = face.springs.step(width, look, now.steady, still);
 
+        let whole = face.springs.gap.value + face.springs.height.value;
+        face.lift = (face.up.value(now.steady) * whole).ceil() as f32;
+
         if view == View::Voice || self.voice_works() {
             self.move_voice(now);
         }
@@ -2425,7 +2524,7 @@ impl Island {
         face.views.each_into(now.steady, &mut views);
         for (view, alpha, y, _) in views {
             canvas.alpha = alpha as f32;
-            canvas.shift = (0.0, y as f32 + face.springs.gap.value as f32);
+            canvas.shift = (0.0, y as f32 + face.springs.gap.value as f32 - face.lift);
             if canvas.alpha > 0.0 {
                 if view == View::Voice {
                     let light = &self.voice.talk.light;
@@ -2450,15 +2549,17 @@ impl Island {
 
         let outline = face.outline();
         let (l, t, r, b) = outline.bounds();
-        let bounds = Rect::new(l as f32, t as f32, (r - l) as f32, (b - t) as f32);
+        let mut bounds = Rect::new(l as f32, t as f32, (r - l) as f32, (b - t) as f32);
+        bounds.y -= face.lift;
         mask.clear();
         if let Some(path) = path(&outline) {
-            let at = Transform::from_scale(scale, scale);
+            let at = face.place(scale);
             mask.fill_path(&path, FillRule::Winding, true, at);
         }
         face.layer = Some(layer);
         face.mask = Some(mask);
         let frame = moves
+            || !face.up.done(now.steady)
             || face.views.end() > now.steady
             || (view == View::Alert && self.bot_since.is_some())
             || (itself && (self.turning.is_some() || self.lyrics_slide(now)))
@@ -2467,7 +2568,39 @@ impl Island {
                 .as_ref()
                 .and_then(|shown| shown.moving.as_ref())
                 .is_some_and(|moving| !moving.done(now.steady));
-        (bounds, self.wakes(view, now, frame, true))
+        // Out of sight nothing of it moves.
+        let mut next = self.wakes(view, now, frame, !face.away(now.steady));
+        next.at = next.at.into_iter().chain(face.hides).min();
+        (bounds, next)
+    }
+
+    /// The closed island goes out of sight, as its settings say, or comes back.
+    fn hide(&mut self, face: &mut Face, view: View, itself: bool, now: &Now) {
+        let held = itself && (self.pointer.is_some() || self.dragging || self.ui.dropping);
+        let closed = view == View::Closed;
+        let goes = match self.settings.auto_hide {
+            AutoHide::Off => false,
+            AutoHide::Always => true,
+            AutoHide::Windows => face.under,
+        };
+        let up = if closed && face.over {
+            true
+        } else if closed && goes && !held {
+            let after = Duration::from_secs(self.settings.auto_hide_delay.into());
+            let at = *face.hides.get_or_insert(now.steady + after);
+            face.tucked() || at <= now.steady
+        } else {
+            face.hides = None;
+            false
+        };
+        if up {
+            // Nothing is due while it is there.
+            face.hides = None;
+        }
+        face.tuck(up, self.settings.reduce_motion, now.steady);
+        if itself {
+            self.tucked = up;
+        }
     }
 
     /// The bot's gesture goes on to now, until it is over.
@@ -3121,6 +3254,8 @@ mod tests {
         let mut island = Island::new(settings, cosmic, &now);
         island.quiet = || false;
         island.disturb = |_| {};
+        island.claim = Claim::None;
+        island.claims = |_| {};
         island.hear(Said::Service(true), &now);
         let ms = now.ms();
         told(
@@ -4117,6 +4252,90 @@ mod tests {
         let (_, next) = picture(&mut island, &at(ms));
         let wait = next.at.unwrap() - at(ms).steady;
         assert!(wait > Duration::from_secs(55), "{wait:?}");
+    }
+
+    #[test]
+    fn left_alone_it_hides_and_the_pointer_brings_it_back() {
+        let mut island = island(Settings {
+            auto_hide: AutoHide::Always,
+            auto_hide_delay: 1,
+            ..Settings::default()
+        });
+        picture(&mut island, &at(0));
+        let (bounds, next) = picture(&mut island, &at(900));
+        assert!(bounds.bottom() > 20.0);
+        assert_eq!(next.at.map(|when| when <= at(1000).steady), Some(true));
+        picture(&mut island, &at(1000));
+        let (bounds, _) = picture(&mut island, &at(1500));
+        assert!(bounds.bottom() <= 0.0 && island.face.away(at(1500).steady));
+
+        // An alert comes down, and goes again with what it said.
+        let song = alerts::of_song(&island.model.playing);
+        island.say(song, &at(2000));
+        (2000..2600).step_by(16).for_each(|ms| {
+            picture(&mut island, &at(ms));
+        });
+        assert!(picture(&mut island, &at(2600)).0.bottom() > 40.0);
+        island.alert_over(&at(3000));
+        (3000..4100).step_by(16).for_each(|ms| {
+            picture(&mut island, &at(ms));
+        });
+        assert!(picture(&mut island, &at(4600)).0.bottom() <= 0.0);
+
+        // The pointer has it back, and opens it by moving on it.
+        island.point(Some((300.0, 1.0)), &at(5000));
+        assert_eq!(island.opens, None);
+        picture(&mut island, &at(5000));
+        assert!(picture(&mut island, &at(5400)).0.bottom() > 20.0);
+        assert_eq!((island.opens, island.view()), (None, View::Closed));
+        island.point(Some((301.0, 5.0)), &at(5500));
+        island.tick(&at(5700));
+        assert_eq!(island.view(), View::Open);
+    }
+
+    #[test]
+    fn it_makes_room_for_a_window_that_reaches_it() {
+        let mut island = island(Settings {
+            auto_hide: AutoHide::Windows,
+            auto_hide_delay: 1,
+            ..Settings::default()
+        });
+        picture(&mut island, &at(0));
+        picture(&mut island, &at(3000));
+        assert!(!island.face.tucked());
+        island.face.under = true;
+        picture(&mut island, &at(3100));
+        picture(&mut island, &at(4100));
+        assert!(island.face.tucked());
+        island.face.under = false;
+        picture(&mut island, &at(4500));
+        assert!(!island.face.tucked());
+    }
+
+    #[test]
+    fn a_focus_session_is_quiet() {
+        thread_local!(static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        let mut island = island(Settings::default());
+        island.quiet = || QUIET.get();
+        island.disturb = |on| QUIET.set(on);
+        told(
+            &mut island,
+            "Pomodoro1",
+            "State",
+            timing(true, at(0).ms()),
+            &at(0),
+        );
+        assert!(QUIET.get());
+        // Turned off by hand, it stays off.
+        QUIET.set(false);
+        told(
+            &mut island,
+            "Pomodoro1",
+            "State",
+            timing(false, at(0).ms()),
+            &at(10),
+        );
+        assert!(!QUIET.get());
     }
 
     #[test]

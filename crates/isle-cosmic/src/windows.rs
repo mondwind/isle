@@ -56,6 +56,7 @@ struct Other {
     app: String,
     title: String,
     front: bool,
+    full: bool,
     id: isize,
     /// Which came to the front when: the later, the larger.
     used: u64,
@@ -92,6 +93,11 @@ impl Windows {
         (self.all.iter())
             .find(|other| other.front && !other.app.is_empty())
             .map(|other| other.app.as_str())
+    }
+
+    /// Whether a window has a whole display.
+    pub fn fullscreen(&self) -> bool {
+        self.all.iter().any(|other| other.full)
     }
 
     /// Brings a window of the first of `apps` that has one to the front.
@@ -194,6 +200,7 @@ impl Dispatch2<ExtForeignToplevelListV1, Window> for Extra {
                 app: String::new(),
                 title: String::new(),
                 front: false,
+                full: false,
                 id: windows.count as isize,
                 used: 0,
             });
@@ -234,6 +241,7 @@ impl Dispatch2<ExtForeignToplevelHandleV1, Window> for Extra {
                     cosmic.destroy();
                 }
                 windows.all.retain(|other| other.handle != *handle);
+                window.gone(handle);
                 handle.destroy();
             }
             _ => return,
@@ -254,8 +262,10 @@ impl Dispatch2<ZcosmicToplevelHandleV1, Window> for Extra {
         let zcosmic_toplevel_handle_v1::Event::State { state } = event else {
             return;
         };
-        let front = (state.as_chunks::<4>().0.iter())
-            .any(|state| u32::from_ne_bytes(*state) == State::Activated as u32);
+        let is = |what: State| {
+            (state.as_chunks::<4>().0.iter()).any(|state| u32::from_ne_bytes(*state) == what as u32)
+        };
+        let (front, full) = (is(State::Activated), is(State::Fullscreen));
         let windows = &mut window.windows;
         let other = (windows.all.iter_mut()).find(|other| other.cosmic.as_ref() == Some(handle));
         if let Some(other) = other {
@@ -264,6 +274,7 @@ impl Dispatch2<ZcosmicToplevelHandleV1, Window> for Extra {
                 other.used = windows.count;
             }
             other.front = front;
+            other.full = full;
             window.fronted();
         }
     }

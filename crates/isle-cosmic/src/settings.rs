@@ -58,6 +58,18 @@ pub enum OpenOn {
     Click,
 }
 
+/// When the closed island goes out of sight, up into the screen's edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoHide {
+    #[default]
+    Off,
+    /// While the pointer is elsewhere.
+    Always,
+    /// While a window reaches up to it.
+    Windows,
+}
+
 /// Which displays the island is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -119,6 +131,13 @@ pub struct Settings {
     pub icon_only_tabs: bool,
     /// The pointer resting on a tab turns to its page.
     pub hover_tabs: bool,
+    pub auto_hide: AutoHide,
+    /// How long it stays before it hides, in seconds.
+    pub auto_hide_delay: u32,
+    /// Do Not Disturb during focus sessions.
+    pub focus_dnd: bool,
+    /// What there is to say shows over a fullscreen app too.
+    pub alerts_over_fullscreen: bool,
     pub lyrics_online: bool,
     pub lyrics_netease: bool,
     pub album_covers: bool,
@@ -230,6 +249,10 @@ impl Default for Settings {
             compact_song_title: false,
             icon_only_tabs: false,
             hover_tabs: false,
+            auto_hide: AutoHide::Off,
+            auto_hide_delay: 3,
+            focus_dnd: true,
+            alerts_over_fullscreen: false,
             lyrics_online: true,
             lyrics_netease: false,
             album_covers: true,
@@ -328,6 +351,7 @@ impl Settings {
     /// Every number within what the GNOME extension's settings allow.
     fn kept(mut self) -> Self {
         self.hover_delay = self.hover_delay.clamp(60, 1000);
+        self.auto_hide_delay = self.auto_hide_delay.clamp(1, 60);
         self.island_motion_ms = self.island_motion_ms.clamp(MOTION_LEAST_MS, MOTION_MOST_MS);
         self.event_alert_minutes = self.event_alert_minutes.min(60);
         self.usage_warn = self.usage_warn.clamp(50, 99);

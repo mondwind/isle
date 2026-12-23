@@ -16,6 +16,7 @@ mod compose;
 mod deeds;
 mod drag;
 mod files;
+mod focus;
 mod icons;
 mod island;
 mod levels;

@@ -604,6 +604,22 @@ impl Prefs {
                         "Rest the pointer on a tab to turn to its page",
                     ),
                     self.choice(
+                        "auto-hide",
+                        "Auto-hide",
+                        "Out of sight, up into the screen\u{2019}s edge; the pointer there brings it back",
+                        &[("Off", "off"), ("Always", "always"), ("Beside windows", "windows")],
+                    ),
+                    self.number(
+                        "auto-hide-delay",
+                        "Hide after",
+                        "How long the island stays once the pointer has left it",
+                        1,
+                        60,
+                        1,
+                        |s| format!("{s} s"),
+                    )
+                    .when(set.auto_hide != crate::settings::AutoHide::Off),
+                    self.choice(
                         "island-monitor",
                         "Display",
                         "With more than one display, where the island is",
@@ -750,6 +766,11 @@ impl Prefs {
                         |s| format!("{s} seconds"),
                     )
                     .when(self.notices),
+                    self.switch(
+                        "alerts-over-fullscreen",
+                        "Over full-screen apps",
+                        "Off, what there is to say waits until the film or the game is over",
+                    ),
                 ],
             },
             Group {
@@ -813,6 +834,11 @@ impl Prefs {
                         "chimes",
                         "Sounds",
                         "As the timer ends and a reminder comes",
+                    ),
+                    self.switch(
+                        "focus-dnd",
+                        "Do Not Disturb while you focus",
+                        "On as a focus session starts, and off again as it ends",
                     ),
                 ],
             },
