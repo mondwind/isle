@@ -12,6 +12,7 @@ mod calls;
 mod canvas;
 mod capture;
 mod clipboard;
+mod compose;
 mod deeds;
 mod drag;
 mod files;

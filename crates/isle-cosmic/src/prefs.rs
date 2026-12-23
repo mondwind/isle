@@ -1393,6 +1393,7 @@ impl Prefs {
             alpha: 1.0,
             clip: None,
             glass: false,
+            caret: None,
         };
         c.fill(Rect::new(0.0, 0.0, wide, tall), 0.0, theme.back, 1.0);
         self.draw_sections(&mut c, tall);

@@ -270,6 +270,8 @@ pub struct Ui {
     pub task: Edit,
     pub event: Edit,
     pub ask: Edit,
+    /// What an input method is still composing in the field typed in.
+    pub composes: String,
     /// The day chosen in the calendar; none: today.
     pub day: Option<Date>,
     /// The month on show, by its first day; none: the chosen day's.
@@ -306,6 +308,7 @@ impl Default for Ui {
             task: Edit::new(TITLE_MOST),
             event: Edit::new(TITLE_MOST),
             ask: Edit::new(ASK_MOST),
+            composes: String::new(),
             day: None,
             month: None,
             scroll: HashMap::new(),
@@ -484,14 +487,31 @@ pub fn field_plain(c: &mut Draw, cx: &mut Cx, which: Field, rect: Rect, hint: &s
     let lit = c.target(rect, Action::Type(which));
     c.fill(rect, 10.0, if lit || on { GREY } else { CARD }, 1.0);
     let inner = Rect::new(rect.x + 10.0, rect.y, rect.w - 40.0, rect.h);
-    typed(c, cx.ui.field(which), on, inner, style(13.0, 400), hint);
+    let composes = if on {
+        cx.ui.composes.clone()
+    } else {
+        String::new()
+    };
+    let edit = cx.ui.field(which);
+    typed(c, edit, &composes, on, inner, style(13.0, 400), hint);
 }
 
-/// The words of `edit` in `inner`, its caret and what is selected while it has the keyboard (`on`).
-pub fn typed(c: &mut Draw, edit: &Edit, on: bool, inner: Rect, set: Style, hint: &str) {
+/// The words of `edit` in `inner`, its caret and what is selected while it has the keyboard (`on`); what an input
+/// method `composes` stands underlined at the caret.
+pub fn typed(
+    c: &mut Draw,
+    edit: &Edit,
+    composes: &str,
+    on: bool,
+    inner: Rect,
+    set: Style,
+    hint: &str,
+) {
     let rect = inner;
-    let text = edit.text().to_owned();
-    let caret = c.measure(&text[..edit.caret()], set);
+    let mut text = edit.text().to_owned();
+    let start = c.measure(&text[..edit.caret()], set);
+    text.insert_str(edit.caret(), composes);
+    let caret = c.measure(&text[..edit.caret() + composes.len()], set);
     // A longer line slides so its caret stays in sight.
     let slid = if on {
         (caret + 2.0 - inner.w).max(0.0)
@@ -502,7 +522,7 @@ pub fn typed(c: &mut Draw, edit: &Edit, on: bool, inner: Rect, set: Style, hint:
     let moved = Rect::new(inner.x + c.shift.0, inner.y + c.shift.1, inner.w, inner.h);
     c.clip = Some(before.map_or(moved, |clip| moved.within(&clip)));
     let x = inner.x - slid;
-    if on && edit.has_selection() {
+    if on && edit.has_selection() && composes.is_empty() {
         let range = edit.selection();
         let from = c.measure(&text[..range.start], set);
         let to = c.measure(&text[..range.end], set);
@@ -525,7 +545,13 @@ pub fn typed(c: &mut Draw, edit: &Edit, on: bool, inner: Rect, set: Style, hint:
     } else {
         c.text(&text, set, x, rect.cy(), WHITE, 1.0);
     }
+    if !composes.is_empty() {
+        let under = Rect::new(x + start, rect.cy() + 8.5, caret - start, 1.0);
+        c.fill(under, 0.0, WHITE, 0.7);
+    }
     if on {
+        let (dx, dy) = c.shift;
+        c.caret = Some(Rect::new(x + caret + dx, rect.cy() - 8.0 + dy, 1.5, 16.0));
         c.fill(
             Rect::new(x + caret, rect.cy() - 8.0, 1.5, 16.0),
             0.0,

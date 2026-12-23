@@ -606,7 +606,8 @@ impl Pen {
             } else {
                 "Reply"
             };
-            typed(c, edit, true, inner, style(14.0, 500), hint);
+            let set = style(14.0, 500);
+            typed(c, edit, &cx.ui.composes, true, inner, set, hint);
             let button = Rect::round(own.right() - 20.0, own.cy(), 30.0, 30.0);
             let (icon, press) = if blank {
                 ("mic-symbolic", Press::Mic)

@@ -368,6 +368,7 @@ pub struct Island {
     pub model: Model,
     /// Whether the desktop blurs what is behind the island: without that there is no glass.
     pub blurs: bool,
+    caret: Option<Rect>,
     settings: Settings,
     cosmic: CosmicClock,
     ui: Ui,
@@ -599,6 +600,7 @@ impl Island {
         Self {
             model: Model::default(),
             blurs: false,
+            caret: None,
             agents: agents::Agents::default(),
             voice: voice::Voice::new(&settings, now.steady),
             acts: acts::Acts::default(),
@@ -2300,6 +2302,16 @@ impl Island {
 
     // Drawing.
 
+    /// Where the field typed in has its caret, in the window.
+    pub fn caret(&self) -> Option<Rect> {
+        self.caret.filter(|_| self.focused)
+    }
+
+    /// An input method is composing `words`, not written yet.
+    pub fn composes(&mut self, words: String) {
+        self.ui.composes = words;
+    }
+
     /// How thick the glass's smoke is; none: the island is black.
     pub fn smoke(&self) -> Option<f32> {
         let glass = self.settings.island_theme == Theme::Glass && self.blurs;
@@ -2396,6 +2408,7 @@ impl Island {
             alpha: 1.0,
             clip: None,
             glass,
+            caret: None,
         };
 
         // It may only be known as tall as it is once it is laid out.
@@ -2428,8 +2441,10 @@ impl Island {
                 self.draw_view(&mut canvas, view, now);
             }
         }
+        let caret = canvas.caret;
         self.art = Some(art);
         if itself {
+            self.caret = caret;
             self.targets = targets;
         }
 
@@ -3517,6 +3532,25 @@ mod tests {
         island.key(Key::Escape, &at(ms));
         island.key(Key::Escape, &at(ms));
         assert_eq!(island.view(), View::Closed);
+    }
+
+    #[test]
+    fn what_an_input_method_composes_shows_before_it_is_written() {
+        let mut island = island(Settings::default());
+        island.hear(Said::Toggle("todo".into()), &at(0));
+        island.focus(true, &at(0));
+        let ms = settle(&mut island, 0, "todo-plain");
+        assert_eq!(island.caret(), None);
+        press(&mut island, |a| *a == Action::Type(Field::Task), &at(ms));
+        picture(&mut island, &at(ms));
+        let before = island.caret().unwrap();
+        island.composes("nihongo".into());
+        settle(&mut island, ms, "todo-composing");
+        assert!(island.caret().unwrap().x > before.x + 20.0);
+        assert_eq!(island.ui.task.text(), "");
+        island.composes(String::new());
+        picture(&mut island, &at(ms));
+        assert_eq!(island.caret(), Some(before));
     }
 
     #[test]

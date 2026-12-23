@@ -378,6 +378,8 @@ pub struct Canvas<'a, A> {
     pub clip: Option<Rect>,
     /// On glass: greys are panes of white, the signal colours and grey words a step brighter.
     pub glass: bool,
+    /// Where the caret of the field typed in was drawn, in the window.
+    pub caret: Option<Rect>,
 }
 
 impl<A> Canvas<'_, A> {

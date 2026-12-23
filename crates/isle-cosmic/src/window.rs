@@ -69,6 +69,7 @@ use crate::bus::{self, Bus, Said};
 use crate::canvas::Rect;
 use crate::capture::Capture;
 use crate::clipboard::{Clipboard, is_terminal};
+use crate::compose::Compose;
 use crate::drag::Drags;
 use crate::files;
 use crate::island::{Button, Face, HEIGHT, Island, Key, Keyboard, Now, Over, View, WIDTH, Want};
@@ -123,6 +124,7 @@ pub fn run() -> anyhow::Result<()> {
 
     let (said, heard) = channel();
     let bus = bus::start(said.clone())?;
+    let compose = Compose::new(&globals, &qh);
     let clipboard = Clipboard::new(&globals, &qh, said.clone());
     let drags = Drags::new(&globals, &qh);
     mics::start(said.clone());
@@ -165,6 +167,7 @@ pub fn run() -> anyhow::Result<()> {
         windows,
         capture,
         clipboard,
+        compose,
         typed_into: false,
         xdg: XdgShell::bind(&globals, &qh).ok(),
         dialog: None,
@@ -289,6 +292,7 @@ pub struct Window {
     pub windows: Windows,
     pub capture: Capture,
     pub clipboard: Clipboard,
+    pub compose: Compose,
     pub drags: Drags,
     said: Sender<Said>,
     overlaps: Option<ZcosmicOverlapNotifyV1>,
@@ -296,7 +300,7 @@ pub struct Window {
     qh: QueueHandle<Window>,
     bus: Bus,
     settings: Settings,
-    island: Island,
+    pub island: Island,
     places: Places,
     /// A display went: whether the island is still where it is to be is looked at next.
     unsettled: bool,
@@ -531,7 +535,7 @@ impl Window {
         }
     }
 
-    fn changed(&mut self) {
+    pub fn changed(&mut self) {
         for surface in &mut self.surfaces {
             surface.stale = true;
         }
@@ -586,6 +590,7 @@ impl Window {
             dialog.knows(&self.island.model.models, self.island.blurs);
         }
         self.draw_dialog();
+        self.compose.follow(self.island.caret());
         self.keyboard_mode();
         self.point();
         for call in self.island.calls() {
@@ -912,7 +917,7 @@ impl Window {
     }
 
     /// Whether `surface` is the island itself, not a copy.
-    fn ours(&self, surface: &wl_surface::WlSurface) -> bool {
+    pub fn ours(&self, surface: &wl_surface::WlSurface) -> bool {
         self.which(surface) == Some(self.home)
     }
 
@@ -1192,6 +1197,7 @@ impl SeatHandler for Window {
             _ => {}
         }
         self.clipboard.seat(&seat, qh);
+        self.compose.seat(&seat, qh);
         self.drags.seat(&seat, qh);
         if self.idle.is_none() {
             self.idle = self
