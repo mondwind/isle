@@ -20,12 +20,13 @@ use zbus::proxy::CacheProperties;
 use zbus::{Connection, MatchRule, Message, MessageStream, interface, message};
 
 use crate::clipboard::Copied;
+use crate::deeds::Outcome;
 use crate::mics::Mics;
 
 const DAEMON: &str = "io.github.zickrian.isle.Daemon";
 const DAEMON_PATH: &str = "/io/github/zickrian/isle/Daemon";
 /// The interfaces the island shows, before `io.github.zickrian.isle.`.
-const INTERFACES: [&str; 11] = [
+const INTERFACES: [&str; 12] = [
     "Media1",
     "Pomodoro1",
     "Todo1",
@@ -37,6 +38,7 @@ const INTERFACES: [&str; 11] = [
     "Shelf1",
     "Share1",
     "Agents1",
+    "Assistant1",
 ];
 const PREFIX: &str = "io.github.zickrian.isle.";
 
@@ -68,6 +70,18 @@ pub enum Said {
     Withdrawn(String),
     /// An AI's hook is in (true) or out, or why not.
     Hooked(String, bool, Result<(), String>),
+    /// The microphone's level as the assistant listens (0 to 1).
+    Voice(f64),
+    /// The assistant could not be asked, or not that: which request, and why.
+    Unasked(u64, String),
+    /// Something it did later on: what it says, and whether that is good.
+    Notice(String, bool),
+    /// The picked model of an AI isn't on its plan: whose, the plan, the model, and what answers instead.
+    Switched(String, String, String, String),
+    /// What came of an action of its, by the batch it is of.
+    Did(u64, Outcome),
+    /// The text selected, which the assistant asked for.
+    Selected(String),
     /// Something was copied.
     Copied(Copied),
     /// isled keeps the last text copied as this.
@@ -111,6 +125,17 @@ pub enum Body {
     Bytes(Vec<u8>, String),
     Files(Vec<String>),
     Note(u32),
+    IdText(u64, String),
+    /// A request to the assistant, by the island's own count of them: the words (none where it is to listen), what
+    /// the island knows, and pictures.
+    Request {
+        count: u64,
+        words: Option<String>,
+        context: String,
+        pictures: Vec<Vec<u8>>,
+    },
+    /// What the actions of a step did.
+    Results(u64, String),
     Times(Vec<Stretch>),
 }
 
@@ -409,6 +434,17 @@ fn hear(signal: &Message, said: &Sender<Said>) -> anyhow::Result<()> {
             said.send(Said::Withdrawn(signal.body().deserialize()?))
                 .ok();
         }
+        ("Assistant1", "Level") => {
+            said.send(Said::Voice(signal.body().deserialize()?)).ok();
+        }
+        ("Assistant1", "Notice") => {
+            let (text, good) = signal.body().deserialize()?;
+            said.send(Said::Notice(text, good)).ok();
+        }
+        ("Assistant1", "ModelSwitched") => {
+            let (ai, plan, picked, used) = signal.body().deserialize()?;
+            said.send(Said::Switched(ai, plan, picked, used)).ok();
+        }
         ("System1", "Event") => {
             said.send(Said::System(signal.body().deserialize()?)).ok();
         }
@@ -417,13 +453,31 @@ fn hear(signal: &Message, said: &Sender<Said>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn send(bus: &Connection, said: &Sender<Said>, call: &Call) -> zbus::Result<()> {
+/// Makes `call` on a connection of its own, and waits for its end. For what isled does for anyone (tasks, events,
+/// reminders, timers, players).
+pub fn carry(call: &Call) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())?;
+    let made = runtime.block_on(async { pass(&Connection::session().await?, call).await });
+    made.map(|_| ()).map_err(why)
+}
+
+/// Why a call failed, as isled put it.
+fn why(err: zbus::Error) -> String {
+    match err {
+        zbus::Error::MethodError(_, Some(why), _) => why,
+        err => err.to_string(),
+    }
+}
+
+/// Makes `call`: the answer.
+async fn pass(bus: &Connection, call: &Call) -> zbus::Result<Message> {
     if let Body::Note(id) = call.body {
         let path = "/org/freedesktop/Notifications";
-        let service = crate::notes::SERVICE;
-        let to = Some(service);
-        bus.call_method(to, path, to, call.method, &(id,)).await?;
-        return Ok(());
+        let to = Some(crate::notes::SERVICE);
+        return bus.call_method(to, path, to, call.method, &(id,)).await;
     }
     let interface = format!("{PREFIX}{}", call.interface);
     macro_rules! call {
@@ -438,7 +492,7 @@ async fn send(bus: &Connection, said: &Sender<Said>, call: &Call) -> zbus::Resul
             .await
         };
     }
-    let answer = match &call.body {
+    match &call.body {
         Body::None => call!(&()),
         Body::Flag(on) => call!(&(on,)),
         Body::Number(n) => call!(&(n,)),
@@ -451,15 +505,37 @@ async fn send(bus: &Connection, said: &Sender<Said>, call: &Call) -> zbus::Resul
         Body::Bytes(bytes, app) => call!(&(bytes, app)),
         Body::Files(uris) => call!(&(uris,)),
         Body::Times(times) => call!(&(times,)),
-        Body::Note(_) => return Ok(()),
-    };
+        Body::Note(id) => call!(&(id,)),
+        Body::IdText(id, text) => call!(&(id, text)),
+        Body::Request {
+            words,
+            context,
+            pictures,
+            ..
+        } => match words {
+            None => call!(&(context,)),
+            Some(words) if pictures.is_empty() => call!(&(words, context)),
+            Some(words) => call!(&(words, pictures, context)),
+        },
+        Body::Results(step, results) => call!(&(step, results)),
+    }
+}
+
+async fn send(bus: &Connection, said: &Sender<Said>, call: &Call) -> zbus::Result<()> {
+    let answer = pass(bus, call).await;
     if let ("SetHooked", Body::TextFlag(ai, on)) = (call.method, &call.body) {
-        let done = match &answer {
-            Ok(_) => Ok(()),
-            Err(zbus::Error::MethodError(_, Some(why), _)) => Err(why.clone()),
-            Err(err) => Err(err.to_string()),
-        };
+        let done = answer.map(|_| ()).map_err(why);
         said.send(Said::Hooked(ai.clone(), *on, done)).ok();
+        return Ok(());
+    }
+    if let (Body::Request { count, .. }, Err(err)) = (&call.body, &answer) {
+        let there = matches!(err, zbus::Error::MethodError(..));
+        let words = if there {
+            why(err.clone())
+        } else {
+            "Isle\u{2019}s service isn\u{2019}t running".into()
+        };
+        said.send(Said::Unasked(*count, words)).ok();
         return Ok(());
     }
     let answer = answer?;

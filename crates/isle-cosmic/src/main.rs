@@ -12,6 +12,7 @@ mod calls;
 mod canvas;
 mod capture;
 mod clipboard;
+mod deeds;
 mod drag;
 mod files;
 mod icons;
@@ -27,6 +28,7 @@ mod prefs;
 mod protocols;
 mod settings;
 mod setup;
+mod talk;
 mod window;
 mod windows;
 
@@ -39,12 +41,12 @@ Without an option it shows the island, until the session ends.
 
   --open [PAGE]  opens the island that runs, with the keyboard in it, or closes
                  it when it is open there: home, music, notifications, timer,
-                 reminders, clipboard, files, calendar, apps,
-                 devices or usage. For a shortcut in COSMIC Settings.
+                 reminders, clipboard, files, calendar, apps, devices, usage, or
+                 assistant, which listens then. For a shortcut in COSMIC Settings.
   --settings     opens Isle's settings
   --setup        sets it up for you: makes room for it in COSMIC's panel, shows
-                 notifications in it, opens it with Super+N, and starts it with
-                 your session
+                 notifications in it, opens it with Super+N and the assistant with
+                 Super+Shift+N, and starts it with your session
   --undo         turns it off and puts COSMIC's settings back as they were
   --notifications isle|cosmic
                  who shows the apps' notifications as they come: the island, or

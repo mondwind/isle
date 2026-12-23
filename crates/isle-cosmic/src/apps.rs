@@ -26,8 +26,12 @@ pub struct App {
     pub id: String,
     pub name: String,
     pub icon: String,
+    /// What starts it, as its desktop file has it.
+    pub exec: String,
+    /// It runs in a terminal.
+    pub terminal: bool,
     /// It is not to be listed.
-    hidden: bool,
+    pub hidden: bool,
 }
 
 /// The app whose windows are called `id`; none without a desktop file.
@@ -106,6 +110,8 @@ fn read(path: &Path) -> Option<App> {
         match line.split_once('=') {
             Some(("Name", name)) => app.name = name.trim().into(),
             Some(("Icon", icon)) => app.icon = icon.trim().into(),
+            Some(("Exec", exec)) => app.exec = exec.trim().into(),
+            Some(("Terminal", on)) => app.terminal = on.trim() == "true",
             Some(("NoDisplay" | "Hidden", on)) => app.hidden |= on.trim() == "true",
             _ => {}
         }

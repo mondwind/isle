@@ -133,21 +133,15 @@ pub fn short(name: &str, most: usize) -> String {
 
 /// Opens what is at `uri` in the user's own app for it.
 pub fn open(uri: &str) {
-    run("xdg-open", &[uri]);
+    run(&["xdg-open", uri]);
 }
 
-/// Runs `program` beside the island.
-pub fn run(program: &'static str, with: &[&str]) {
-    let with: Vec<String> = with.iter().map(|word| (*word).to_owned()).collect();
+/// Starts a program that goes on without the island.
+pub fn run(argv: &[&str]) {
+    let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
     std::thread::spawn(move || {
-        let done = std::process::Command::new(program)
-            .args(&with)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if let Err(err) = done {
-            log::warn!("{program} could not be run: {err}");
+        if let Err(err) = crate::deeds::spawn(&argv) {
+            log::warn!("{} could not be run: {err:#}", argv[0]);
         }
     });
 }

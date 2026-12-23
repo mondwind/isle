@@ -54,6 +54,8 @@ const TEXT_BYTES: usize = 512 * 1024;
 const IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// An app that says nothing for so long isn't going to.
 const ANSWERS_IN: Duration = Duration::from_secs(5);
+/// The assistant doesn't wait longer than this for the text selected.
+const SELECTED_IN: Duration = Duration::from_millis(500);
 /// A password manager clears what it copied this soon after; the copy then leaves the history too.
 const CLEARED_IN: Duration = Duration::from_secs(90);
 /// A secret that could not be read stands for any copy this soon after it: better one copy left out.
@@ -207,7 +209,11 @@ pub fn is_terminal(app: &str) -> bool {
 
 /// Reads at most `most` bytes: none if there are more, or the app holding them stopped answering.
 pub fn read_all(pipe: OwnedFd, most: usize) -> Option<Vec<u8>> {
-    let until = Instant::now() + ANSWERS_IN;
+    read_within(pipe, most, ANSWERS_IN)
+}
+
+fn read_within(pipe: OwnedFd, most: usize, long: Duration) -> Option<Vec<u8>> {
+    let until = Instant::now() + long;
     let mut file = std::fs::File::from(pipe);
     let (mut all, mut part) = (Vec::new(), vec![0; 64 * 1024]);
     loop {
@@ -287,6 +293,8 @@ pub struct Clipboard {
     keyboards: Option<ZwpVirtualKeyboardManagerV1>,
     device: Option<(ExtDataControlDeviceV1, WlSeat)>,
     offer: Option<ExtDataControlOfferV1>,
+    /// The text selected, and the window it was selected in.
+    selected: Option<(ExtDataControlOfferV1, Option<isize>)>,
     /// What is there as the island starts was copied before.
     started: bool,
     said: Option<Sender<Said>>,
@@ -344,6 +352,42 @@ impl Clipboard {
         keyboard.key(1, V, 0);
         keyboard.modifiers(0, 0, 0, 0);
         keyboard.destroy();
+    }
+
+    /// Something else is selected, in the window `front`.
+    fn selects(&mut self, offer: Option<ExtDataControlOfferV1>, front: Option<isize>) {
+        let before = self.selected.take();
+        if let Some((before, _)) = before {
+            before.destroy();
+        }
+        self.selected = offer.map(|offer| (offer, front));
+    }
+
+    /// Reads the text selected in the window `target`, in its own time: nothing where there is none, or it is slow.
+    pub fn selection(&self, target: isize) -> impl FnOnce() -> String + use<> {
+        let offer = (self.selected.as_ref())
+            .filter(|(_, front)| *front == Some(target))
+            .map(|(offer, _)| offer.clone());
+        move || {
+            let read = || {
+                let offer = offer?;
+                let kinds = offer.data::<Kinds>()?.0.lock().ok()?.clone();
+                let has = |kind: &str| kinds.iter().any(|other| other == kind);
+                let kind = TEXTS.into_iter().find(|kind| has(kind))?;
+                if has(SECRET_HINT) {
+                    return None;
+                }
+                let (from, to) = pipe()?;
+                offer.receive(kind.to_owned(), to.as_fd());
+                drop(to);
+                Connection::from_backend(offer.backend().upgrade()?)
+                    .flush()
+                    .ok()?;
+                let bytes = read_within(from, TEXT_BYTES, SELECTED_IN)?;
+                Some(String::from_utf8_lossy(&bytes).replace('\0', ""))
+            };
+            read().unwrap_or_default()
+        }
     }
 
     /// Something else is on the clipboard.
@@ -439,7 +483,10 @@ impl Dispatch2<ExtDataControlDeviceV1, Window> for Extra {
         use ext_data_control_device_v1::Event;
         match event {
             Event::Selection { id } => window.clipboard.changed(id, conn),
-            Event::PrimarySelection { id: Some(offer) } => offer.destroy(),
+            Event::PrimarySelection { id } => {
+                let front = window.windows.list().into_iter().find(|win| win.front);
+                window.clipboard.selects(id, front.map(|win| win.id));
+            }
             Event::Finished => {
                 if let Some((device, _)) = window.clipboard.device.take() {
                     device.destroy();

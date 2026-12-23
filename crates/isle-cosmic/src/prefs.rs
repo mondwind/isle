@@ -3,8 +3,10 @@
 
 //! Isle's Settings: what its window shows and does. The window itself is `window::dialog`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
+use isle_core::bot;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tiny_skia::Pixmap;
@@ -13,6 +15,7 @@ use crate::apps;
 use crate::bus::Body;
 use crate::canvas::{Art, Canvas, RED, Rect, Rgb, Style, Target, WHITE, figures, style};
 use crate::island::Key;
+use crate::model::Catalog;
 use crate::pages::Page;
 use crate::settings::{Notices, Settings, cosmic, cosmic_folders};
 
@@ -128,17 +131,19 @@ pub enum Section {
     Music,
     Shelf,
     Usage,
+    Assistant,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::Island,
         Section::Pages,
         Section::Alerts,
         Section::Music,
         Section::Shelf,
         Section::Usage,
+        Section::Assistant,
         Section::About,
     ];
 
@@ -150,6 +155,7 @@ impl Section {
             Section::Music => "Music",
             Section::Shelf => "Shelf",
             Section::Usage => "AI Usage",
+            Section::Assistant => "Assistant",
             Section::About => "About",
         }
     }
@@ -162,6 +168,7 @@ impl Section {
             Section::Music => "music",
             Section::Shelf => "shelf",
             Section::Usage => "gauge",
+            Section::Assistant => "sparkle-symbolic",
             Section::About => "info-symbolic",
         }
     }
@@ -177,6 +184,7 @@ impl Section {
 pub enum Job {
     ClearCopies,
     ClearApps,
+    ClearChat,
     Reset,
     Report,
     Shortcuts,
@@ -186,7 +194,10 @@ pub enum Job {
 impl Job {
     /// It can't be taken back, so it is asked twice.
     fn sure(self) -> bool {
-        matches!(self, Job::ClearCopies | Job::ClearApps | Job::Reset)
+        matches!(
+            self,
+            Job::ClearCopies | Job::ClearApps | Job::ClearChat | Job::Reset
+        )
     }
 }
 
@@ -221,7 +232,7 @@ pub enum Ask {
 #[derive(Debug, Clone, PartialEq)]
 enum What {
     Switch(bool, Act),
-    Choice(Vec<(&'static str, Act)>, usize),
+    Choice(Vec<(String, Act)>, usize),
     Number(String, Option<Act>, Option<Act>),
     Button(&'static str, Act),
     /// A tab: up, down, and whether it shows.
@@ -317,6 +328,8 @@ pub struct Prefs {
     sure: Option<Job>,
     picking: Option<Vec<apps::App>>,
     said: Option<Job>,
+    /// The AIs signed in, as isled last found them.
+    pub models: HashMap<String, Catalog>,
     pointer: Option<(f32, f32)>,
     targets: Vec<Target<Act>>,
     /// The rows as last drawn: top and bottom, before scrolling.
@@ -341,6 +354,7 @@ impl Prefs {
             sure: None,
             picking: None,
             said: None,
+            models: HashMap::new(),
             pointer: None,
             targets: Vec::new(),
             drawn: Vec::new(),
@@ -400,6 +414,7 @@ impl Prefs {
             Section::Music => self.music(),
             Section::Shelf => self.shelf(),
             Section::Usage => self.usage(),
+            Section::Assistant => self.assistant(),
             Section::About => self.about(),
         }
     }
@@ -416,18 +431,12 @@ impl Prefs {
         row(title, note, What::Switch(on, Act::Set(key, json!(!on))))
     }
 
-    fn choice(
-        &self,
-        key: &'static str,
-        title: &str,
-        note: &str,
-        all: &[(&'static str, &str)],
-    ) -> Row {
+    fn choice(&self, key: &'static str, title: &str, note: &str, all: &[(&str, &str)]) -> Row {
         let now = self.value(key);
         let at = all.iter().position(|(_, id)| now == json!(id));
         let all = all
             .iter()
-            .map(|(name, id)| (*name, Act::Set(key, json!(id))))
+            .map(|(name, id)| ((*name).to_owned(), Act::Set(key, json!(id))))
             .collect();
         row(title, note, What::Choice(all, at.unwrap_or(0)))
     }
@@ -907,6 +916,180 @@ impl Prefs {
         ]
     }
 
+    fn assistant(&self) -> Vec<Group> {
+        let set = &self.settings;
+        let on = set.voice_assistant;
+        let look = |key, title: &str, note: &str, all: Vec<(&str, &str)>| {
+            self.choice(key, title, note, &all).when(on)
+        };
+        let shapes = bot::shapes();
+        let shapes = shapes
+            .iter()
+            .map(|shape| (shape.label.as_str(), shape.id.as_str()));
+        let colors = bot::COLORS.iter().map(|color| (color.label, color.id));
+        let natural = [("Natural", bot::NATURAL)];
+        let mut rows = vec![
+            self.switch(
+                "voice-assistant",
+                "AI assistant",
+                "The \u{2726} in the open island and its shortcut. Off, Isle never asks an AI",
+            ),
+            self.choice(
+                "voice-provider",
+                "AI",
+                "Answers with your own sign-in; Isle runs its actions",
+                &[
+                    ("Automatic", "auto"),
+                    ("Claude", "claude"),
+                    ("Codex", "codex"),
+                    ("Grok", "grok"),
+                    ("OpenCode", "opencode"),
+                    ("Pi", "pi"),
+                    ("Antigravity", "agy"),
+                ],
+            )
+            .when(on),
+        ];
+        rows.extend(self.ai_models().map(|row| row.when(on)));
+        vec![
+            Group {
+                title: "Assistant",
+                note: "Press Super+Shift+N and speak, or click the \u{2726} and type. Speech is recognised on this computer; the request goes to the AI you pick, with your own sign-in and plan.",
+                rows,
+            },
+            Group {
+                title: "Speech",
+                note: "",
+                rows: vec![
+                    self.choice(
+                        "voice-speech-model",
+                        "Speech recognition",
+                        "Bigger is more accurate, and slower; downloaded once",
+                        &[
+                            ("Tiny (44 MB)", "tiny"),
+                            ("Base (82 MB)", "base"),
+                            ("Small (265 MB)", "small"),
+                            ("Medium (823 MB)", "medium"),
+                        ],
+                    )
+                    .when(on),
+                    self.choice(
+                        "voice-language",
+                        "Language",
+                        "The language you speak",
+                        &[
+                            ("Any (detected)", ""),
+                            ("English", "en"),
+                            ("German", "de"),
+                            ("French", "fr"),
+                            ("Spanish", "es"),
+                            ("Italian", "it"),
+                            ("Portuguese", "pt"),
+                            ("Dutch", "nl"),
+                            ("Polish", "pl"),
+                            ("Japanese", "ja"),
+                            ("Indonesian", "id"),
+                            ("Indonesian or English", "id,en"),
+                        ],
+                    )
+                    .when(on),
+                ],
+            },
+            Group {
+                title: "Privacy",
+                note: "",
+                rows: vec![
+                    self.choice(
+                        "voice-keep-chat",
+                        "Keep the conversation",
+                        "Never more than a day; then it is deleted, with the AI\u{2019}s copy",
+                        &[
+                            ("Until midnight", "day"),
+                            ("2 quiet hours", "idle-2h"),
+                            ("30 quiet minutes", "idle-30m"),
+                        ],
+                    )
+                    .when(on),
+                    self.job(
+                        Job::ClearChat,
+                        "Clear the conversation now",
+                        "Deletes it here and the AI\u{2019}s copy of it",
+                        "Clear",
+                    )
+                    .when(on),
+                    self.switch(
+                        "voice-use-selection",
+                        "Use selected text",
+                        "Send the text you have selected, so the AI can work on it; never from terminals or password managers",
+                    )
+                    .when(on),
+                    self.switch(
+                        "voice-read-notifications",
+                        "Read notifications",
+                        "Let the AI read your recent notifications when you ask about them",
+                    )
+                    .when(on),
+                ],
+            },
+            Group {
+                title: "Look",
+                note: "",
+                rows: vec![
+                    look("bot-shape", "Shape", "", shapes.collect()),
+                    look(
+                        "bot-color",
+                        "Colour",
+                        "Natural: the shape\u{2019}s own colours, where it has some",
+                        natural.into_iter().chain(colors).collect(),
+                    ),
+                    look(
+                        "bot-glow",
+                        "Glow",
+                        "The light along the island\u{2019}s edge",
+                        vec![("Match", "match"), ("Classic", "classic")],
+                    ),
+                ],
+            },
+        ]
+    }
+
+    /// The model of the AI picked: those its plan allows, once isled asked.
+    fn ai_models(&self) -> Option<Row> {
+        let (key, name) = match self.settings.voice_provider.as_str() {
+            "claude" => ("voice-claude-model", "Claude"),
+            "codex" => ("voice-codex-model", "Codex"),
+            "grok" => ("voice-grok-model", "Grok"),
+            "opencode" => ("voice-opencode-model", "OpenCode"),
+            "pi" => ("voice-pi-model", "Pi"),
+            "agy" => ("voice-agy-model", "Antigravity"),
+            _ => return None,
+        };
+        let catalog = self.models.get(self.settings.voice_provider.as_str());
+        let own = catalog.and_then(|catalog| catalog.default_name.as_deref());
+        let own = match own {
+            Some(own) => format!("Default ({own})"),
+            None => format!("{name}\u{2019}s default"),
+        };
+        let mut all = vec![(own, String::new())];
+        for model in catalog.map(|catalog| &catalog.models).into_iter().flatten() {
+            all.push((model.name.clone(), model.id.clone()));
+        }
+        let now = self.value(key).as_str().unwrap_or_default().to_owned();
+        // One picked that isn't on the plan now comes back once it is.
+        if all.iter().all(|(_, id)| *id != now) {
+            all.push((now.clone(), now.clone()));
+        }
+        let at = all.iter().position(|(_, id)| *id == now).unwrap_or(0);
+        let all = all.into_iter();
+        let all = all.map(|(name, id)| (name, Act::Set(key, json!(id))));
+        let plan = catalog.and_then(|catalog| catalog.plan.clone());
+        let note = match plan.filter(|plan| !plan.is_empty()) {
+            Some(plan) => format!("On your {plan} plan"),
+            None => "Shows what your plan allows once Isle asked".into(),
+        };
+        Some(row("Model", note, What::Choice(all.collect(), at)))
+    }
+
     fn about(&self) -> Vec<Group> {
         vec![
             Group {
@@ -1056,7 +1239,8 @@ impl Prefs {
                 }
                 self.focus = Focus::Sections;
                 self.sure = None;
-                return None;
+                let asks = section == Section::Assistant && self.settings.voice_assistant;
+                return asks.then_some(Ask::Call("Assistant1", "RefreshModels", Body::None));
             }
             Act::Pick(on) => {
                 self.picking = on.then(|| apps::all(&self.settings.clipboard_ignored_apps));
@@ -1082,6 +1266,7 @@ impl Prefs {
                 return Some(match job {
                     Job::ClearCopies => Ask::Call("Clipboard1", "Clear", Body::None),
                     Job::ClearApps => Ask::Call("AppUsage1", "Clear", Body::None),
+                    Job::ClearChat => Ask::Call("Assistant1", "ClearChat", Body::None),
                     job => Ask::Do(job),
                 });
             }
@@ -1303,6 +1488,25 @@ impl Prefs {
                 }
                 c.centred(words, style(13.0, 600), rect.cx(), cy, ink, alpha);
             }
+            What::Choice(all, at) if stepped(c, all) => {
+                let to = |by: isize| Some(all.get(at.checked_add_signed(by)?)?.1.clone());
+                let wide = control(c, &row.what);
+                self.round(
+                    c,
+                    "chevron-right-symbolic",
+                    right - 15.0,
+                    cy,
+                    &to(1),
+                    row.on,
+                    alpha,
+                );
+                let left = right - wide + 15.0;
+                self.round(c, "chevron-left-symbolic", left, cy, &to(-1), row.on, alpha);
+                let (name, room) = (&all[*at].0, wide - 72.0);
+                let long = c.measure(name, style(13.0, 600)).min(room);
+                let x = right - (wide + long) / 2.0;
+                c.fitted(name, style(13.0, 600), x, cy, room, theme.ink, alpha);
+            }
             What::Choice(all, at) => {
                 let wide = control(c, &row.what);
                 let whole = Rect::new(right - wide, cy - 15.0, wide, 30.0);
@@ -1381,16 +1585,32 @@ impl Prefs {
     }
 }
 
+/// How wide these are, all beside each other.
+fn beside(c: &mut Canvas<Act>, all: &[(String, Act)]) -> f32 {
+    let names = all
+        .iter()
+        .map(|(name, _)| c.measure(name, style(12.5, 600)) + 24.0);
+    names.sum()
+}
+
+/// Whether they are too many for that: one shows, with the ones before and after it a press away.
+fn stepped(c: &mut Canvas<Act>, all: &[(String, Act)]) -> bool {
+    beside(c, all) > 320.0
+}
+
 /// How wide what is at a row's right is.
 fn control(c: &mut Canvas<Act>, what: &What) -> f32 {
     match what {
         What::Switch(..) => 44.0,
         What::Words(words) => c.measure(words, figures(13.0, 500)),
         What::Button(words, _) => c.measure(words, style(13.0, 600)) + 32.0,
-        What::Choice(all, _) => all
-            .iter()
-            .map(|(name, _)| c.measure(name, style(12.5, 600)) + 24.0)
-            .sum(),
+        What::Choice(all, _) if stepped(c, all) => {
+            let names = all
+                .iter()
+                .map(|(name, _)| c.measure(name, style(13.0, 600)));
+            names.fold(0.0, f32::max).min(180.0) + 76.0
+        }
+        What::Choice(all, _) => beside(c, all),
         What::Number(..) => 30.0 + 88.0 + 30.0,
         What::Tab(..) => 44.0 + 13.0 + 66.0,
     }
@@ -1456,6 +1676,9 @@ mod tests {
                 prefs.theme = if light { LIGHT } else { DARK };
                 let name = format!("{}{}", section.name(), if light { "-light" } else { "" });
                 picture(&mut prefs, &name);
+                prefs.scroll = 400.0;
+                picture(&mut prefs, &format!("{name}-below"));
+                prefs.scroll = 0.0;
             }
         }
     }

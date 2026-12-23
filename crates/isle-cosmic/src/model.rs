@@ -290,6 +290,133 @@ pub struct Agent {
     pub edited_ms: i64,
 }
 
+/// Where a request to the assistant is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    #[default]
+    Idle,
+    Listening,
+    Transcribing,
+    Thinking,
+    /// The island carries out actions, and tells isled what came of them.
+    Acting,
+    Reply,
+    Error,
+    /// A request is being typed: only the island knows.
+    #[serde(skip)]
+    Typing,
+}
+
+impl Stage {
+    /// A request is being worked on.
+    pub fn works(self) -> bool {
+        matches!(self, Self::Transcribing | Self::Thinking | Self::Acting)
+    }
+
+    pub fn answered(self) -> bool {
+        matches!(self, Self::Reply | Self::Error)
+    }
+}
+
+/// How a command the assistant asked for goes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// For Run or Deny.
+    #[default]
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    Denied,
+    Stopped,
+}
+
+impl Status {
+    pub fn live(self) -> bool {
+        matches!(self, Self::Waiting | Self::Running)
+    }
+}
+
+/// A command the assistant asked for.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Task {
+    pub id: String,
+    pub command: String,
+    pub why: String,
+    pub detail: String,
+    pub risks: Vec<String>,
+    pub status: Status,
+    pub output: String,
+    pub seconds: f64,
+    /// What stops it.
+    pub stop: Vec<String>,
+}
+
+/// `Assistant1.State`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Assistant {
+    pub phase: Stage,
+    pub heard: String,
+    pub reply: String,
+    pub actions: Vec<serde_json::Value>,
+    pub error: String,
+    pub hint: String,
+    /// Signing in to `provider` (its program at `program`) would mend it.
+    pub sign_in: bool,
+    pub provider: String,
+    pub program: String,
+    /// Downloading the speech `model` would.
+    pub set_up: bool,
+    pub model: String,
+    /// The reply asks something back.
+    pub listen: bool,
+    pub heard_nothing: bool,
+    pub activity: String,
+    pub draft: String,
+    pub card: Option<Task>,
+    /// Counts the replies, and the batches of actions on the way.
+    pub turn: u64,
+    pub step: u64,
+}
+
+/// A line of the conversation (`Assistant1.History`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Line {
+    pub role: isle_core::panel::Role,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub spoken: bool,
+    #[serde(default)]
+    pub thumbs: Vec<std::path::PathBuf>,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub status: Option<Status>,
+    #[serde(default)]
+    pub at: i64,
+}
+
+/// `Assistant1.Models`, of one AI.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Catalog {
+    pub plan: Option<String>,
+    pub default_name: Option<String>,
+    pub models: Vec<Choice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Choice {
+    pub id: String,
+    pub name: String,
+}
+
 /// All of it.
 #[derive(Debug, Default)]
 pub struct Model {
@@ -306,6 +433,10 @@ pub struct Model {
     pub reminders: Vec<Reminder>,
     pub system: System,
     pub usage: Usage,
+    pub assistant: Assistant,
+    pub chat: Vec<Line>,
+    /// Each AI signed in, its plan and the models that allows.
+    pub models: HashMap<String, Catalog>,
     /// The AIs that take Isle's hook.
     pub agents: HashMap<String, Agent>,
     pub apps: AppTimes,
@@ -328,6 +459,9 @@ impl Model {
             ("Calendar1", "Events") => read(json, &mut self.events),
             ("Reminders1", "Items") => read(json, &mut self.reminders),
             ("Agents1", "Agents") => read(json, &mut self.agents),
+            ("Assistant1", "State") => read(json, &mut self.assistant),
+            ("Assistant1", "Models") => read(json, &mut self.models),
+            ("Assistant1", "History") => read(json, &mut self.chat),
             ("System1", "State") => read(json, &mut self.system),
             ("Clipboard1", "Items") => read(json, &mut self.clips),
             ("Shelf1", "Items") => read(json, &mut self.shelf),

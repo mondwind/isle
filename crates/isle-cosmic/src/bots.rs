@@ -5,7 +5,7 @@
 
 use std::f64::consts::PI;
 
-use isle_core::bot::{Badge, EyePose, Glyph, Icon, Pose, SAMPLES, Shades, shapes};
+use isle_core::bot::{Badge, Bot, EyePose, Glyph, Icon, Pose, SAMPLES, Shades, shapes};
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap,
     Point, RadialGradient, Shader, SpreadMode, Stroke, Transform,
@@ -39,6 +39,12 @@ pub fn icon(c: &mut Draw, icon: &Icon, rect: Rect, fills: bool, badge: Option<Ba
         }
         Some(())
     });
+}
+
+/// The living one, as it stands now.
+pub fn draw(c: &mut Draw, bot: &Bot, rect: Rect) {
+    let pose = bot.pose(f64::from(rect.w * c.scale));
+    drawn(c, rect, |into, place| paint(into, &pose, place));
 }
 
 /// Hands `paint` a picture as large as `rect` and the room round it, and draws that.

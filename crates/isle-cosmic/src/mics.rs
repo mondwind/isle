@@ -12,14 +12,17 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use log::debug;
 use pulseaudio::protocol::{
-    self, AuthParams, Command, CommandReply, GetSourceInfo, MAX_VERSION, Prop, Props,
-    SetDeviceMuteParams, SourceInfo, SourceOutputInfo, SourceOutputInfoList, SubscriptionMask,
+    self, AuthParams, ChannelVolume, Command, CommandReply, GetSinkInfo, GetSourceInfo,
+    MAX_VERSION, Prop, Props, SetDeviceMuteParams, SetDeviceVolumeParams, SinkInfo, SourceInfo,
+    SourceOutputInfo, SourceOutputInfoList, SubscriptionMask, Volume,
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::bus::Said;
+use crate::deeds::Level;
 
 const DEFAULT: &CStr = c"@DEFAULT_SOURCE@";
+const SPEAKER: &CStr = c"@DEFAULT_SINK@";
 /// Without a sound server it is looked for again, ever less often.
 const AGAIN: Duration = Duration::from_secs(2);
 const AT_MOST: Duration = Duration::from_secs(120);
@@ -201,4 +204,83 @@ pub fn mute(on: bool) {
             log::warn!("the microphone could not be muted: {err:#}");
         }
     });
+}
+
+/// Sets the default speaker's volume, at most 100%, its channels as far apart as they were; one that is muted is heard
+/// again.
+pub fn volume(level: Level) -> anyhow::Result<()> {
+    let mut server = Server::connect()?;
+    let speaker: SinkInfo = server.ask(&Command::GetSinkInfo(GetSinkInfo {
+        index: None,
+        name: Some(SPEAKER.to_owned()),
+    }))?;
+    server.tell(&Command::SetSinkVolume(SetDeviceVolumeParams {
+        device_index: None,
+        device_name: Some(SPEAKER.to_owned()),
+        volume: moved(&speaker.cvolume, level),
+    }))?;
+    if speaker.muted {
+        mute_speaker(&mut server, false)?;
+    }
+    Ok(())
+}
+
+/// Mutes the default speaker, or lets it be heard again.
+pub fn mute_sound(on: bool) -> anyhow::Result<()> {
+    mute_speaker(&mut Server::connect()?, on)
+}
+
+fn mute_speaker(server: &mut Server, on: bool) -> anyhow::Result<()> {
+    server.tell(&Command::SetSinkMute(SetDeviceMuteParams {
+        device_index: None,
+        device_name: Some(SPEAKER.to_owned()),
+        mute: on,
+    }))
+}
+
+/// `volume` at `level`, by its loudest channel.
+fn moved(volume: &ChannelVolume, level: Level) -> ChannelVolume {
+    let norm = f64::from(Volume::NORM.as_u32());
+    let loudest = volume.channels().iter().map(Volume::as_u32).max();
+    let loudest = f64::from(loudest.unwrap_or(0));
+    let to = match level {
+        Level::To(percent) => percent / 100.0,
+        Level::By(more) => loudest / norm + more / 100.0,
+    };
+    let to = to.clamp(0.0, 1.0) * norm;
+    let mut all = ChannelVolume::empty();
+    for channel in volume.channels() {
+        let share = if loudest > 0.0 {
+            f64::from(channel.as_u32()) / loudest
+        } else {
+            1.0
+        };
+        all.push(Volume::from_u32_clamped((to * share).round() as u32));
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_channels_keep_their_balance() {
+        let of = |all: [u32; 2]| {
+            let mut volume = ChannelVolume::empty();
+            for channel in all {
+                volume.push(Volume::from_u32_clamped(channel));
+            }
+            volume
+        };
+        let raw = |volume: ChannelVolume| -> Vec<u32> {
+            volume.channels().iter().map(Volume::as_u32).collect()
+        };
+        let half = of([0x8000, 0x4000]);
+        assert_eq!(raw(moved(&half, Level::To(100.0))), [0x10000, 0x8000]);
+        assert_eq!(raw(moved(&half, Level::By(25.0))), [0xc000, 0x6000]);
+        assert_eq!(raw(moved(&half, Level::By(-90.0))), [0, 0]);
+        // From silence both come back alike.
+        assert_eq!(raw(moved(&of([0, 0]), Level::To(50.0))), [0x8000, 0x8000]);
+    }
 }

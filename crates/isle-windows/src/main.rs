@@ -11,8 +11,6 @@ mod ai;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod apps;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod aura;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod bar;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod battery;
@@ -85,7 +83,7 @@ mod voice;
 
 // The rules Isle's Linux front ends drawn in Rust share with Windows'.
 #[cfg_attr(not(windows), allow(unused_imports))]
-use isle_core::{bot, call, clock, edit, motion, osd, shape, spring, timer};
+use isle_core::{aura, bot, call, clock, edit, motion, osd, shape, spring, timer};
 
 #[cfg(windows)]
 mod win;

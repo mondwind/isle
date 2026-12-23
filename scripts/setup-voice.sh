@@ -38,6 +38,13 @@ if [ -z "$MODEL" ]; then
     MODEL="$({ gsettings --schemadir "$SCHEMAS" get org.gnome.shell.extensions.isle voice-speech-model ||
         gsettings get org.gnome.shell.extensions.isle voice-speech-model; } 2>/dev/null | tr -d "'" || true)"
 fi
+# On COSMIC the settings are a file.
+COSMIC=0
+case ":${XDG_CURRENT_DESKTOP:-}:" in *:COSMIC:*) COSMIC=1 ;; esac
+CHOSEN="${XDG_CONFIG_HOME:-$HOME/.config}/isle/cosmic.json"
+if [ "$COSMIC" = 1 ] && [ "$GIVEN" = 0 ]; then
+    MODEL="$(sed -n 's/.*"voice-speech-model": *"\([a-z]*\)".*/\1/p' "$CHOSEN" 2>/dev/null || true)"
+fi
 MODEL="${MODEL:-small}"
 
 # The official whisper.cpp files (8-bit), as isle-whisper names them: file, SHA-256, size.
@@ -82,7 +89,7 @@ step "Downloading the '$MODEL' speech model ($((SIZE / 1000000)) MB) to $MODELS"
 fetch "$WHISPER_URL/$FILE" "$FILE" "$SHA"
 fetch "$VAD_URL/$VAD_FILE" "$VAD_FILE" "$VAD_SHA"
 # isled runs the model chosen in Settings, so a model named here becomes that choice.
-if [ "$GIVEN" = 1 ]; then
+if [ "$GIVEN" = 1 ] && [ "$COSMIC" = 0 ]; then
     if { gsettings --schemadir "$SCHEMAS" set org.gnome.shell.extensions.isle voice-speech-model "$MODEL" ||
         gsettings set org.gnome.shell.extensions.isle voice-speech-model "$MODEL"; } 2>/dev/null; then
         echo "Settings → Assistant → Speech recognition is now '$MODEL'."
@@ -145,4 +152,7 @@ if [ -x "$ISLED" ]; then
 else
     echo "isled is not installed yet; install Isle, then run isled --doctor."
 fi
-echo "Done. Pick the AI in Settings → Assistant if you have more than one, then press Super+I and speak."
+keys="Super+I"
+# COSMIC has that one for its windows.
+[ "$COSMIC" = 0 ] || keys="Super+Shift+N"
+echo "Done. Pick the AI in Settings → Assistant if you have more than one, then press $keys and speak."

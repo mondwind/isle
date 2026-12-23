@@ -147,6 +147,23 @@ pub struct Settings {
     pub agent_alerts_codex: bool,
     /// Codex's permissions are asked on the island; else Codex asks, or approves, by itself.
     pub agent_asks_codex: bool,
+    /// The assistant, and which AI it is ("auto", "claude"…), each AI with its own model ("": its default).
+    pub voice_assistant: bool,
+    pub voice_provider: String,
+    pub voice_agy_model: String,
+    pub voice_claude_model: String,
+    pub voice_codex_model: String,
+    pub voice_grok_model: String,
+    pub voice_opencode_model: String,
+    pub voice_pi_model: String,
+    /// The model that turns speech into text here, and the language spoken ("": any).
+    pub voice_speech_model: String,
+    pub voice_language: String,
+    /// How long the conversation is kept: "day", "idle-2h" or "idle-30m".
+    pub voice_keep_chat: String,
+    /// What the AI may be told of besides: the text selected as it opens, the notifications.
+    pub voice_use_selection: bool,
+    pub voice_read_notifications: bool,
     /// How the assistant looks: one of Isle's shapes, its colour and the light it gives.
     pub bot_shape: String,
     pub bot_color: String,
@@ -220,6 +237,19 @@ impl Default for Settings {
             agent_alerts_claude: true,
             agent_alerts_codex: true,
             agent_asks_codex: true,
+            voice_assistant: true,
+            voice_provider: "auto".into(),
+            voice_agy_model: "gemini-3.8-flash-low".into(),
+            voice_claude_model: "sonnet".into(),
+            voice_codex_model: String::new(),
+            voice_grok_model: String::new(),
+            voice_opencode_model: String::new(),
+            voice_pi_model: String::new(),
+            voice_speech_model: "small".into(),
+            voice_language: String::new(),
+            voice_keep_chat: "day".into(),
+            voice_use_selection: false,
+            voice_read_notifications: false,
             bot_shape: "circle".into(),
             bot_color: "cloud".into(),
             bot_glow: "match".into(),
@@ -355,15 +385,25 @@ impl Notices {
     }
 
     fn write(name: &str, value: &str) -> anyhow::Result<()> {
-        let cosmic = dirs::config_dir().context("no home folder")?.join("cosmic");
-        let folder = cosmic.join(NOTIFICATIONS).join("v1");
-        std::fs::create_dir_all(&folder)?;
-        // Whole or not at all: COSMIC reads it as it changes. Beside the settings, not among them.
-        let new = cosmic.join(format!(".isle-{}", std::process::id()));
-        std::fs::write(&new, value)?;
-        std::fs::rename(&new, folder.join(name))?;
-        Ok(())
+        write_cosmic(NOTIFICATIONS, name, value)
     }
+}
+
+fn write_cosmic(of: &str, name: &str, value: &str) -> anyhow::Result<()> {
+    let cosmic = dirs::config_dir().context("no home folder")?.join("cosmic");
+    let folder = cosmic.join(of).join("v1");
+    std::fs::create_dir_all(&folder)?;
+    // Whole or not at all: COSMIC reads it as it changes. Beside the settings, not among them.
+    let new = cosmic.join(format!(".isle-{}", std::process::id()));
+    std::fs::write(&new, value)?;
+    std::fs::rename(&new, folder.join(name))?;
+    Ok(())
+}
+
+/// COSMIC's dark style, or its light one.
+pub fn set_dark(on: bool) -> anyhow::Result<()> {
+    let value = if on { "true" } else { "false" };
+    write_cosmic("com.system76.CosmicTheme.Mode", "is_dark", value)
 }
 
 /// What COSMIC's clock in the panel is set to (Settings → Time & Language).

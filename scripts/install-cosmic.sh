@@ -36,12 +36,30 @@ if [ "$SYSTEM" = 0 ] && [ "$(id -u)" -eq 0 ]; then
     exit 1
 fi
 
+PROGRAMS=(isled isle-cosmic)
 if [ -f bin/isle-cosmic ]; then
     BUILT=bin
+    [ ! -f bin/isle-whisper ] || PROGRAMS+=(isle-whisper)
 else
     step "Building (needs Rust 1.89 or newer, and libxkbcommon's development files)"
     cargo build --release --locked -p isle-daemon -p isle-cosmic
     BUILT="${CARGO_TARGET_DIR:-target}/release"
+    # The assistant's speech recognition: whisper.cpp, built with cmake; Vulkan for the GPU. Typing works without it.
+    if command -v cmake >/dev/null && command -v c++ >/dev/null; then
+        step "Building isle-whisper"
+        FEATURES=()
+        if ! command -v glslc >/dev/null || ! pkg-config --exists vulkan; then
+            echo "Vulkan headers or glslc not found: speech recognition will use the processor only."
+            FEATURES=(--no-default-features)
+        fi
+        if cargo build --release --locked -p isle-whisper "${FEATURES[@]}"; then
+            PROGRAMS+=(isle-whisper)
+        else
+            echo "isle-whisper did not build (it needs libclang too): the assistant understands typing only."
+        fi
+    else
+        echo "cmake or a C++ compiler not found: skipping isle-whisper, so the assistant understands typing only."
+    fi
 fi
 
 step "Installing"
@@ -57,7 +75,7 @@ service() {
     install -Dm644 "$WORK/$1" "$2/$1"
 }
 # In place whole or not at all: copied beside it, then renamed over it, so one that runs is no obstacle.
-for program in isled isle-cosmic; do
+for program in "${PROGRAMS[@]}"; do
     to="$BINDIR/$program"
     [ "$SYSTEM" = 0 ] || to="$DESTDIR/usr/bin/$program"
     install -Dm755 "$BUILT/$program" "$to.new"
@@ -71,6 +89,11 @@ ICON=data/isle.svg
 [ -f "$ICON" ] || ICON=packaging/windows/isle.svg
 install -Dm644 "$ICON" "$SHARE/icons/hicolor/scalable/apps/io.github.zickrian.isle.svg"
 install -Dm644 -t "$DOCS" README.md CHANGELOG.md
+# The assistant: isle-setup-voice downloads the speech model once, isle-charge-limit spares the battery when asked to.
+TOOLS="$BINDIR"
+[ "$SYSTEM" = 0 ] || TOOLS="$DESTDIR/usr/bin"
+install -Dm755 scripts/setup-voice.sh "$TOOLS/isle-setup-voice"
+install -Dm755 scripts/isle-charge-limit "$TOOLS/isle-charge-limit"
 [ "$SYSTEM" = 0 ] || exit 0
 
 install -Dm755 scripts/uninstall-cosmic.sh "$BINDIR/isle-cosmic-uninstall"

@@ -93,10 +93,16 @@ fn system() -> String {
         .filter_map(|name| read(format!("/sys/class/dmi/id/{name}")))
         .collect::<Vec<_>>()
         .join(" ");
-    if machine.is_empty() {
-        format!("{os}, GNOME")
+    let on = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let desktop = if on.split(':').any(|name| name == "COSMIC") {
+        "COSMIC"
     } else {
-        format!("{os}, GNOME, on a {machine}")
+        "GNOME"
+    };
+    if machine.is_empty() {
+        format!("{os}, {desktop}")
+    } else {
+        format!("{os}, {desktop}, on a {machine}")
     }
 }
 

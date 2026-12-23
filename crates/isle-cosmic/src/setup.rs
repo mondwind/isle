@@ -134,7 +134,7 @@ impl Desk {
     /// What was changed, in words; nothing where Isle was set up before: what the user made of it since is theirs.
     fn setup(&self) -> anyhow::Result<Vec<String>> {
         if self.kept.exists() {
-            return Ok(Vec::new());
+            return self.catch_up();
         }
         let mut said = Vec::new();
         let mut changes = Vec::new();
@@ -159,15 +159,24 @@ impl Desk {
                 "Notifications pop up in the island; COSMIC's panel still lists them.".into(),
             );
         }
-        match self.with_shortcut() {
-            Ok(Some(custom)) => {
-                change(SHORTCUTS, CUSTOM, custom);
-                said.push("Super+N opens the island.".into());
+        match self.with_shortcuts() {
+            Ok((custom, given)) => {
+                for keys in &KEYS {
+                    said.push(if given.contains(&keys.name) {
+                        format!("{} {}.", keys.name, keys.does)
+                    } else {
+                        format!(
+                            "{} is taken, so it does not do it: {}. One of your shortcuts can run: {}",
+                            keys.name,
+                            keys.does,
+                            self.runs(keys)
+                        )
+                    });
+                }
+                if !given.is_empty() {
+                    change(SHORTCUTS, CUSTOM, custom);
+                }
             }
-            Ok(None) => said.push(format!(
-                "Super+N is taken, so no shortcut opens the island. One of yours can run: {}",
-                self.opens
-            )),
             Err(err) => said.push(format!(
                 "Your shortcuts could not be read ({err:#}), so none was added."
             )),
@@ -180,15 +189,56 @@ impl Desk {
         Ok(said)
     }
 
+    /// Set up by an Isle before the assistant: its shortcut is added, once.
+    fn catch_up(&self) -> anyhow::Result<Vec<String>> {
+        let mut changes = self.changes()?;
+        let custom = changes.iter().position(|change| change.name == CUSTOM);
+        let talks = &KEYS[1];
+        if custom.is_some_and(|at| changes[at].after.contains(talks.page)) {
+            return Ok(Vec::new());
+        }
+        // Not where it is taken, or the shortcuts can't be read: each update looks again.
+        let Ok(Some(with)) = self.with_shortcut(talks) else {
+            return Ok(Vec::new());
+        };
+        let file = self.file(SHORTCUTS, CUSTOM);
+        let now = std::fs::read_to_string(&file).ok();
+        match custom {
+            Some(at) if now.as_deref() == Some(changes[at].after.as_str()) => {
+                changes[at].after.clone_from(&with);
+            }
+            at => {
+                // The user made more of it since: that is what comes back.
+                if let Some(at) = at {
+                    changes.remove(at);
+                }
+                let before = now.map(|now| self.without(&now).unwrap_or(now));
+                changes.push(Change {
+                    of: SHORTCUTS.into(),
+                    name: CUSTOM.into(),
+                    before,
+                    after: with.clone(),
+                });
+            }
+        }
+        write(&self.kept, &serde_json::to_string_pretty(&changes)?)?;
+        write(&file, &with)?;
+        Ok(vec![format!("{} {}.", talks.name, talks.does)])
+    }
+
+    /// What Isle changed.
+    fn changes(&self) -> anyhow::Result<Vec<Change>> {
+        let text = std::fs::read_to_string(&self.kept)?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("{} can't be read", self.kept.display()))
+    }
+
     /// Puts back what Isle changed. A setting the user changed since keeps their change, without Isle's part in it.
     fn undo(&self) -> anyhow::Result<Vec<String>> {
-        let text = match std::fs::read_to_string(&self.kept) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
-        };
-        let changes: Vec<Change> = serde_json::from_str(&text)
-            .with_context(|| format!("{} can't be read", self.kept.display()))?;
+        if !self.kept.exists() {
+            return Ok(Vec::new());
+        }
+        let changes = self.changes()?;
         let mut said = Vec::new();
         for change in changes {
             let file = self.file(&change.of, &change.name);
@@ -217,7 +267,7 @@ impl Desk {
                 match change.name.as_str() {
                     CENTER => "COSMIC's clock is back in the panel.",
                     SHOWN => "COSMIC shows notifications again.",
-                    _ => "Super+N no longer opens the island.",
+                    _ => "Isle's shortcuts are gone.",
                 }
                 .into(),
             );
@@ -246,23 +296,39 @@ impl Desk {
         })
     }
 
-    /// The user's shortcuts with Super+N for the island; none where Super+N does something else.
-    fn with_shortcut(&self) -> anyhow::Result<Option<String>> {
-        let read = |name: &str| -> anyhow::Result<Shortcuts> {
-            match cosmic(&self.folders, SHORTCUTS, name) {
-                Some(text) if !text.trim().is_empty() => Ok(ron::from_str(&text)?),
-                _ => Ok(Shortcuts::default()),
+    /// The user's shortcuts with Isle's, and which of those are free.
+    fn with_shortcuts(&self) -> anyhow::Result<(String, Vec<&'static str>)> {
+        let mut custom = self.shortcuts(CUSTOM)?;
+        let own = self.shortcuts("defaults")?;
+        let mut given = Vec::new();
+        for keys in &KEYS {
+            if !custom.taken(keys) && !own.taken(keys) {
+                custom.add(keys, &self.runs(keys))?;
+                given.push(keys.name);
             }
-        };
-        let mut custom = read(CUSTOM)?;
-        if [&custom, &read("defaults")?].iter().any(|all| all.taken()) {
+        }
+        Ok((custom.text(), given))
+    }
+
+    /// The user's shortcuts with this one; none where its keys do something already.
+    fn with_shortcut(&self, keys: &Own) -> anyhow::Result<Option<String>> {
+        let mut custom = self.shortcuts(CUSTOM)?;
+        if custom.taken(keys) || self.shortcuts("defaults")?.taken(keys) {
             return Ok(None);
         }
-        custom.0.insert(
-            r#"(modifiers: [Super], key: "n", description: Some("Isle"))"#.into(),
-            format!("Spawn({})", ron::to_string(&self.opens)?),
-        );
+        custom.add(keys, &self.runs(keys))?;
         Ok(Some(custom.text()))
+    }
+
+    fn runs(&self, keys: &Own) -> String {
+        format!("{} {}", self.opens, keys.page).trim().to_owned()
+    }
+
+    fn shortcuts(&self, name: &str) -> anyhow::Result<Shortcuts> {
+        match cosmic(&self.folders, SHORTCUTS, name) {
+            Some(text) if !text.trim().is_empty() => Ok(ron::from_str(&text)?),
+            _ => Ok(Shortcuts::default()),
+        }
     }
 
     /// The shortcuts in `text` without Isle's; none where there is none of Isle's.
@@ -270,7 +336,7 @@ impl Desk {
         let mut custom: Shortcuts = ron::from_str(text).ok()?;
         let before = custom.0.len();
         custom.0.retain(|_, action| {
-            !matches!(ron::from_str(action), Ok(Action::Spawn(command)) if command == self.opens)
+            !matches!(ron::from_str(action), Ok(Action::Spawn(command)) if KEYS.iter().any(|keys| command == self.runs(keys)))
         });
         (custom.0.len() < before).then(|| custom.text())
     }
@@ -328,6 +394,39 @@ impl<'de> Deserialize<'de> for Shortcuts {
     }
 }
 
+/// One of Isle's shortcuts: its keys, what it opens, and what it does in words.
+struct Own {
+    name: &'static str,
+    modifiers: &'static [Modifier],
+    key: &'static str,
+    page: &'static str,
+    title: &'static str,
+    does: &'static str,
+}
+
+/// COSMIC has GNOME's Super+I for its windows.
+const KEYS: [Own; 2] = [
+    Own {
+        name: "Super+N",
+        modifiers: &[Modifier::Super],
+        key: "n",
+        page: "",
+        title: "Isle",
+        does: "opens the island",
+    },
+    Own {
+        name: TALKS,
+        modifiers: &[Modifier::Super, Modifier::Shift],
+        key: "n",
+        page: "assistant",
+        title: "Isle's assistant",
+        does: "opens Isle's assistant",
+    },
+];
+
+/// The assistant's shortcut.
+pub const TALKS: &str = "Super+Shift+N";
+
 /// The keys of a shortcut, as far as Isle asks.
 #[derive(Deserialize)]
 struct Keys {
@@ -337,7 +436,7 @@ struct Keys {
     key: String,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 enum Modifier {
     Ctrl,
     Alt,
@@ -351,13 +450,31 @@ enum Action {
 }
 
 impl Shortcuts {
-    /// Whether Super+N does something already.
-    fn taken(&self) -> bool {
+    /// Whether these keys do something already.
+    fn taken(&self, own: &Own) -> bool {
         self.0.keys().any(|keys| {
             ron::from_str::<Keys>(keys).is_ok_and(|keys| {
-                keys.modifiers == [Modifier::Super] && keys.key.eq_ignore_ascii_case("n")
+                keys.modifiers.len() == own.modifiers.len()
+                    && own
+                        .modifiers
+                        .iter()
+                        .all(|held| keys.modifiers.contains(held))
+                    && keys.key.eq_ignore_ascii_case(own.key)
             })
         })
+    }
+
+    fn add(&mut self, own: &Own, runs: &str) -> anyhow::Result<()> {
+        let held: Vec<String> = own.modifiers.iter().map(|m| format!("{m:?}")).collect();
+        let keys = format!(
+            "(modifiers: [{}], key: {:?}, description: Some({:?}))",
+            held.join(", "),
+            own.key,
+            own.title
+        );
+        self.0
+            .insert(keys, format!("Spawn({})", ron::to_string(runs)?));
+        Ok(())
     }
 
     fn text(&self) -> String {
@@ -419,12 +536,13 @@ mod tests {
     #[test]
     fn it_makes_room_and_leaves_no_trace() {
         let home = Home::new("vanilla");
-        assert_eq!(home.1.setup().unwrap().len(), 3);
+        assert_eq!(home.1.setup().unwrap().len(), 4);
         assert_eq!(home.user(PANEL, CENTER).unwrap(), "Some([])");
         assert_eq!(home.user(NOTIFICATIONS, SHOWN).unwrap(), "0");
         let custom = home.user(SHORTCUTS, CUSTOM).unwrap();
         assert!(
-            custom.contains(r#"Spawn("isle-cosmic --open")"#),
+            custom.contains(r#"Spawn("isle-cosmic --open")"#)
+                && custom.contains(r#"Spawn("isle-cosmic --open assistant")"#),
             "{custom}"
         );
         // An update doesn't do it over: the user may want their clock back.
@@ -458,7 +576,9 @@ mod tests {
         );
         let with = home.user(SHORTCUTS, CUSTOM).unwrap();
         let all: Shortcuts = ron::from_str(&with).unwrap();
-        assert!(all.taken() && all.0.len() == 3, "{with}");
+        assert!(all.taken(&KEYS[0]) && all.0.len() == 3, "{with}");
+        // Super+Shift+N was theirs already.
+        assert!(!with.contains("assistant"), "{with}");
         // COSMIC's Settings wrote it anew with one more, and an applet came: only Isle's part goes.
         home.put(
             "user",
@@ -471,7 +591,7 @@ mod tests {
         home.put("user", PANEL, CENTER, r#"Some(["a.b.Weather","a.b.Tea"])"#);
         home.1.undo().unwrap();
         let left: Shortcuts = ron::from_str(&home.user(SHORTCUTS, CUSTOM).unwrap()).unwrap();
-        assert!(!left.taken() && left.0.len() == 3, "{left:?}");
+        assert!(!left.taken(&KEYS[0]) && left.0.len() == 3, "{left:?}");
         let center = home.user(PANEL, CENTER).unwrap();
         assert_eq!(
             center,
@@ -492,9 +612,42 @@ mod tests {
     }
 
     #[test]
+    fn an_update_adds_the_assistants_shortcut_once() {
+        let home = Home::new("update");
+        let with = |keys: &[&Own]| {
+            let mut all = Shortcuts::default();
+            for own in keys {
+                all.add(own, &home.1.runs(own)).unwrap();
+            }
+            all.text()
+        };
+        let old = with(&[&KEYS[0]]);
+        let changes = [Change {
+            of: SHORTCUTS.into(),
+            name: CUSTOM.into(),
+            before: None,
+            after: old.clone(),
+        }];
+        write(&home.1.kept, &serde_json::to_string(&changes).unwrap()).unwrap();
+        home.put("user", SHORTCUTS, CUSTOM, &old);
+        assert_eq!(home.1.setup().unwrap().len(), 1);
+        assert_eq!(
+            home.user(SHORTCUTS, CUSTOM).unwrap(),
+            with(&[&KEYS[0], &KEYS[1]])
+        );
+        // Taken out by hand, it stays out.
+        home.put("user", SHORTCUTS, CUSTOM, &old);
+        assert_eq!(home.1.setup().unwrap().len(), 0);
+        assert_eq!(home.user(SHORTCUTS, CUSTOM).unwrap(), old);
+        home.put("user", SHORTCUTS, CUSTOM, &with(&[&KEYS[0], &KEYS[1]]));
+        home.1.undo().unwrap();
+        assert_eq!(home.user(SHORTCUTS, CUSTOM), None);
+    }
+
+    #[test]
     fn a_taken_shortcut_and_a_panel_elsewhere_are_left_alone() {
         let home = Home::new("taken");
-        let custom = r#"{(modifiers: [Super], key: "N"): Spawn("notes")}"#;
+        let custom = r#"{(modifiers: [Super], key: "N"): Spawn("notes"), (modifiers: [Shift, Super], key: "n"): Close}"#;
         home.put("user", SHORTCUTS, CUSTOM, custom);
         home.put("user", PANEL, "anchor", "Bottom");
         home.1.setup().unwrap();

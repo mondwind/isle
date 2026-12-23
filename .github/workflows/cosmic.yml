@@ -15,14 +15,15 @@ jobs:
   package:
     # As old as Pop!_OS 24.04, the oldest system with COSMIC.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev
+          # cmake, libclang, the Vulkan headers and glslc are for isle-whisper (whisper.cpp).
+          sudo apt-get install -y libxkbcommon-dev cmake g++ clang libclang-dev libvulkan-dev glslc
       - uses: dtolnay/rust-toolchain@stable
       - name: Package
         run: scripts/package-cosmic.sh

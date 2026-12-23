@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod app_usage;
+pub mod aura;
 pub mod battery;
 pub mod bot;
 pub mod calendar;
@@ -13,6 +14,7 @@ pub mod edit;
 pub mod lrc;
 pub mod motion;
 pub mod osd;
+pub mod panel;
 pub mod pomodoro;
 pub mod release;
 pub mod reminders;

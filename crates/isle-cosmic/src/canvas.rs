@@ -108,6 +108,17 @@ pub struct Style {
     pub tabular: bool,
     /// Set as code is.
     pub mono: bool,
+    /// The words are an answer in light Markdown.
+    pub marks: bool,
+}
+
+impl Style {
+    pub const fn marked(self) -> Self {
+        Self {
+            marks: true,
+            ..self
+        }
+    }
 }
 
 /// `size` px at `weight`.
@@ -117,6 +128,7 @@ pub const fn style(size: f32, weight: u16) -> Style {
         weight,
         tabular: false,
         mono: false,
+        marks: false,
     }
 }
 
@@ -127,6 +139,7 @@ pub const fn figures(size: f32, weight: u16) -> Style {
         weight,
         tabular: true,
         mono: false,
+        marks: false,
     }
 }
 
@@ -136,6 +149,7 @@ pub const fn code(size: f32) -> Style {
         weight: 400,
         tabular: false,
         mono: true,
+        marks: false,
     }
 }
 
@@ -147,6 +161,7 @@ struct WordsKey {
     weight: u16,
     tabular: bool,
     mono: bool,
+    marks: bool,
     width: Option<u32>,
     lines: usize,
 }
@@ -225,6 +240,7 @@ impl Art {
             weight: style.weight,
             tabular: style.tabular,
             mono: style.mono,
+            marks: style.marks,
             width: width.map(f32::to_bits),
             lines,
         };
@@ -259,7 +275,33 @@ impl Art {
             features.enable(FeatureTag::new(b"tnum"));
             attrs = attrs.font_features(features);
         }
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        if style.marks {
+            let runs = isle_core::panel::markup(text)
+                .into_iter()
+                .enumerate()
+                .flat_map(|(i, line)| {
+                    let end = (i > 0).then(|| isle_core::panel::Run {
+                        text: "\n".into(),
+                        bold: false,
+                        code: false,
+                    });
+                    end.into_iter().chain(line)
+                })
+                .collect::<Vec<_>>();
+            let spans = runs.iter().map(|run| {
+                let mut own = attrs.clone();
+                if run.bold {
+                    own = own.weight(Weight(700));
+                }
+                if run.code {
+                    own = own.family(Family::Monospace);
+                }
+                (run.text.as_str(), own)
+            });
+            buffer.set_rich_text(spans, &attrs, Shaping::Advanced, None);
+        } else {
+            buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        }
         buffer.shape_until_scroll(&mut self.fonts, false);
         let (mut widest, mut height) = (0.0f32, 0.0f32);
         for run in buffer.layout_runs() {
@@ -375,7 +417,7 @@ impl<A> Canvas<'_, A> {
         self.art.mask(px, self.layer.width(), self.layer.height())
     }
 
-    fn moved(&self, rect: Rect) -> Rect {
+    pub fn moved(&self, rect: Rect) -> Rect {
         Rect::new(rect.x + self.shift.0, rect.y + self.shift.1, rect.w, rect.h)
     }
 

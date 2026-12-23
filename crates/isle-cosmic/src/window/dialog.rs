@@ -3,6 +3,8 @@
 
 //! The Settings window: a window like any other, its frame COSMIC's, what is in it `prefs`'.
 
+use std::collections::HashMap;
+
 use smithay_client_toolkit::shell::xdg::window::{
     Window as Toplevel, WindowConfigure, WindowDecorations, WindowHandler,
 };
@@ -10,6 +12,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 
 use super::*;
 use crate::clipboard::Put;
+use crate::model::Catalog;
 use crate::prefs::{Ask, Job, LEAST, Prefs, SIZE};
 use crate::settings::Notices;
 
@@ -75,6 +78,14 @@ impl Dialog {
             self.prefs.read();
         }
         self.stale = true;
+    }
+
+    /// What each AI's plan allows.
+    pub fn models(&mut self, models: &HashMap<String, Catalog>) {
+        if self.prefs.models != *models {
+            self.prefs.models.clone_from(models);
+            self.stale = true;
+        }
     }
 
     pub fn typed_into(&self) -> bool {
@@ -202,7 +213,7 @@ impl Window {
                 // It asks the service, git and the AIs' own programs.
                 std::thread::spawn(move || said.send(Said::Report(crate::setup::report())).ok());
             }
-            Some(Ask::Do(Job::Shortcuts)) => files::run("cosmic-settings", &["keyboard"]),
+            Some(Ask::Do(Job::Shortcuts)) => files::run(&["cosmic-settings", "keyboard"]),
             Some(Ask::Do(Job::Site)) => files::open("https://github.com/zickrian/isle"),
             Some(Ask::Do(_)) => {}
         }

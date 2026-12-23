@@ -564,6 +564,9 @@ impl Window {
         self.capture.turn(now.steady, &self.shm, &self.qh);
         let picture = self.capture.due();
         self.next = next.into_iter().chain(probe).chain(picture).min();
+        if let Some(dialog) = &mut self.dialog {
+            dialog.models(&self.island.model.models);
+        }
         self.draw_dialog();
         self.keyboard_mode();
         self.point();
@@ -732,7 +735,17 @@ impl Window {
                     self.windows.show(id, &seat);
                 }
             }
+            Want::Selected(id) => {
+                let read = self.clipboard.selection(id);
+                elsewhere(Box::new(move || Said::Selected(read())));
+            }
             Want::Mute(on) => mics::mute(on),
+            Want::Make(id, does) => {
+                if let Some(seat) = self.seats.seats().next() {
+                    self.windows.make(id, does, &seat);
+                }
+            }
+            Want::Do(id, deed) => elsewhere(Box::new(move || Said::Did(id, deed.carry_out()))),
         }
     }
 

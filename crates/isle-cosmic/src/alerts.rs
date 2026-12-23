@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use isle_core::agents::{self, Request, words};
 use isle_core::bot;
 use isle_core::osd::{self, Fill, Glyph, Reading};
+use isle_core::panel;
 use isle_core::pomodoro::{Phase, PomodoroView, Transition};
 use isle_core::timer;
 use jiff::civil::DateTime;
@@ -17,14 +18,17 @@ use tiny_skia::Pixmap;
 
 use crate::bus::{Body, Call};
 use crate::canvas::{BLUE, GREEN, ORANGE, RED, Rect, Rgb, WHITE, figures, style};
-use crate::model::{Event, NowPlaying, Phone, Reminder, SystemEvent};
+use crate::model::{Assistant, Event, NowPlaying, Phone, Reminder, Stage, SystemEvent, Task};
 use crate::notes::{Note, Rank};
 use crate::pages::{Action, Cx, Draw, Page, music, pill, usage};
 use crate::settings::Settings;
+use crate::talk::Press;
 
 const SHORT: Duration = Duration::from_millis(2600);
 const LONG: Duration = Duration::from_secs(8);
 const NOTICE: Duration = Duration::from_secs(4);
+/// The assistant's longest answer.
+const ANSWER: Duration = Duration::from_secs(12);
 /// A reminder or an event stays until someone has had this long to see it.
 const STICKY: Duration = Duration::from_secs(20);
 /// A notification that isn't kept anywhere.
@@ -65,6 +69,12 @@ pub enum Kind {
     Ask(String),
     Agent(String),
     Hook(String),
+    /// A command the assistant wants run.
+    Task(String),
+    /// Its answer, with the island closed.
+    Reply,
+    /// What it did later on, or how its AI stands.
+    Assistant,
     /// An AI plan's limit: whose and which.
     Limit(String, String),
 }
@@ -164,7 +174,7 @@ impl Alert {
 
     /// Whether it is to be answered: it comes back until it was.
     pub fn waits(&self) -> bool {
-        matches!(self.kind, Kind::Ask(_))
+        matches!(self.kind, Kind::Ask(_) | Kind::Task(_))
     }
 
     /// Whether the pointer resting on it holds it to be read, instead of opening the island over it.
@@ -253,6 +263,57 @@ pub fn of_ask(request: &Request) -> Alert {
     alert.length = agents::ANSWER_WITHIN;
     alert.sticky = true;
     alert.instant = true;
+    alert
+}
+
+/// The assistant wants to run a command.
+pub fn of_task(card: &Task) -> Alert {
+    let line = if card.risks.iter().any(|risk| risk == "root") {
+        "Isle wants to run this \u{b7} asks for your password"
+    } else {
+        "Isle wants to run this"
+    };
+    let mut alert = Alert::new(Kind::Task(card.id.clone()), Badge::Cover, &card.why, line);
+    alert.bot = Some(true);
+    alert.code.clone_from(&card.command);
+    let press = |yes| Action::Talk(Press::Run(yes));
+    alert.buttons = vec![("Deny", press(false)), ("Run", press(true))];
+    alert.length = Duration::from_secs(600);
+    alert.sticky = true;
+    alert.instant = true;
+    alert
+}
+
+/// The assistant's answer, or what went wrong; pressed, it opens in full.
+pub fn of_reply(state: &Assistant) -> Alert {
+    let failed = state.phase == Stage::Error;
+    let or = |text: String, other: &str| {
+        if text.trim().is_empty() {
+            other.to_owned()
+        } else {
+            text
+        }
+    };
+    let (title, line) = if failed {
+        let why = or(state.error.clone(), "Something went wrong");
+        (why, state.hint.clone())
+    } else {
+        let answer = or(panel::plain(&state.reply), "Done");
+        (answer, "Isle Assistant".to_owned())
+    };
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let long = Duration::from_millis(45 * title.chars().count() as u64);
+    let mut alert = Alert::new(Kind::Reply, Badge::Cover, title, line);
+    alert.bot = Some(failed);
+    alert.length = (NOTICE + long).min(ANSWER);
+    alert
+}
+
+/// What the assistant did later on, or which model answers instead.
+pub fn of_assistant(title: String, line: String, good: bool) -> Alert {
+    let mut alert = Alert::new(Kind::Assistant, Badge::Cover, title, line);
+    alert.bot = Some(!good);
+    alert.length = LONG;
     alert
 }
 

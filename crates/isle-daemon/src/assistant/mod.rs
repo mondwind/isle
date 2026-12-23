@@ -112,6 +112,8 @@ fn action_kinds() -> &'static [String] {
 const NEEDS_RELOGIN: &str =
     "I can’t do that yet: Isle was updated, and the update starts once you log out and back in.";
 
+const NOT_ON_COSMIC: &str = "I can’t do that on COSMIC yet.";
+
 /// Where a request is, which picks what the island shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +168,8 @@ struct State {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Context {
+    /// The desktop the front end runs on; "" for GNOME.
+    desktop: String,
     apps: Vec<String>,
     /// The AI picked in Settings ("auto", "agy", "claude", "codex", "grok", "opencode", "pi"), and the model picked for each
     /// ("" for its own default).
@@ -670,13 +674,17 @@ impl Session {
     /// tools it has, and what it must never do.
     fn instructions(&self) -> String {
         let apps = self.context.apps.join(", ");
+        let desktop = match self.context.desktop.as_str() {
+            "" => "GNOME",
+            desktop => desktop,
+        };
         let notifications = if self.context.notifications.is_none() {
             "show the user's notifications (you cannot read them yourself)"
         } else {
             "show the user's notifications"
         };
         format!(
-            "You are Isle, the assistant built into the top bar of the user's Linux (GNOME) desktop: as capable \
+            "You are Isle, the assistant built into the top bar of the user's Linux ({desktop}) desktop: as capable \
              as an expert who knows Linux, this computer and the world inside out, and as easy to talk to as a \
              good friend. You can talk things through, research, find out what is wrong with this computer and \
              fix it, install software, and do things on the desktop. Typed or spoken (speech recognition may \
@@ -744,7 +752,7 @@ impl Session {
              - volume {{level: 0-100}} or {{command: up | down | mute | unmute}}: the sound\n\
              - wifi {{on}}, bluetooth {{on}}, dnd {{on}}: turn Wi-Fi, Bluetooth or Do Not Disturb on or off\n\
              - notifications: {notifications}\n\
-             - settings {{panel}}: open GNOME Settings at wifi, bluetooth, display, sound, power, background, \
+             - settings {{panel}}: open {desktop} Settings at wifi, bluetooth, display, sound, power, background, \
              network, keyboard, mouse, printers, notifications, privacy, applications or system\n\
              - close_app {{app}}: quit an open app by its name\n\
              - open_folder {{path}}: open a folder in Files, e.g. \"~/Downloads\" or \"~/Documents/Projects\"\n\
@@ -857,6 +865,10 @@ impl Session {
         self.context = context;
     }
 
+    fn on_cosmic(&self) -> bool {
+        self.context.desktop == "COSMIC"
+    }
+
     /// Whether the running extension tiles windows (one started before that update does not).
     fn can_arrange(&self) -> bool {
         self.context.actions.iter().any(|kind| kind == "arrange")
@@ -887,7 +899,14 @@ impl Session {
     fn extra(&self) -> String {
         let mut extra = String::new();
         // GNOME Shell keeps the extension it started with until the user logs in again.
-        if !self.can_arrange() {
+        if self.on_cosmic() {
+            extra.push_str(
+                "COSMIC lets no program place windows, and has no Night Light: never use arrange, window left, right, \
+                 top, bottom, the corners or center, or night_light. If asked to place windows, say that Super+Y \
+                 turns COSMIC's own tiling on and off. COSMIC keeps its settings in files under ~/.config/cosmic, \
+                 not in gsettings.\n\n",
+            );
+        } else if !self.can_arrange() {
             extra.push_str(
                 "Tiling windows (arrange, and window left, right, top, bottom, the corners or center) \
                  needs Isle's update, which starts once the user logs out and back in: if asked, say so \
@@ -1584,7 +1603,11 @@ async fn turn(
             }
             music::check(&mut answer.actions).await;
             if session.drop_unrunnable(&mut answer.actions) {
-                answer.say = NEEDS_RELOGIN.into();
+                answer.say = if session.on_cosmic() {
+                    NOT_ON_COSMIC.into()
+                } else {
+                    NEEDS_RELOGIN.into()
+                };
             }
             publish(iface, |state| {
                 state.phase = Phase::Reply;
@@ -2351,6 +2374,21 @@ mod tests {
         let mut actions = vec![serde_json::json!({"type": "teleport"})];
         assert!(!session.drop_unrunnable(&mut actions));
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn cosmic_is_told_what_it_cannot_do() {
+        let mut session = Session::default();
+        assert!(session.instructions().contains("Linux (GNOME) desktop"));
+        session.adopt(Context {
+            desktop: "COSMIC".into(),
+            actions: vec!["window".into()],
+            ..Context::default()
+        });
+        let told = session.instructions();
+        assert!(told.contains("Linux (COSMIC) desktop") && told.contains("open COSMIC Settings"));
+        let extra = session.extra();
+        assert!(extra.contains("Super+Y") && !extra.contains("logs out and back in"));
     }
 
     #[test]

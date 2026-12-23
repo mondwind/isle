@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 zickrian
 
+//! The light along the island's edge: an alert's, and the assistant's.
+
 use std::time::Duration;
 
 /// Where in its flow, and how bright, the still glow of an alert is drawn (ALERT_GLOW_TIME, ALERT_GLOW_LEVEL).

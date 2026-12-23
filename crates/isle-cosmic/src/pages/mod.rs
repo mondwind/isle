@@ -27,7 +27,7 @@ use tiny_skia::Pixmap;
 
 use crate::apps::Looks;
 use crate::bus::{Body, Call};
-use crate::canvas::{BLUE, CARD, Canvas, GREY, GREY_LIT, Rect, Rgb, WHITE, style};
+use crate::canvas::{BLUE, CARD, Canvas, GREY, GREY_LIT, Rect, Rgb, Style, WHITE, style};
 use crate::model::Model;
 use crate::notes::Kept;
 use crate::settings::Settings;
@@ -189,6 +189,8 @@ pub enum Field {
     Event,
     /// In the clipboard's history.
     Search,
+    /// To the assistant.
+    Ask,
 }
 
 /// What a press asks for.
@@ -240,6 +242,8 @@ pub enum Action {
     OpenFile(String),
     /// The way in for a phone, or through the firewall, to the clipboard.
     CopyLink,
+    /// To the assistant, or on its panel.
+    Talk(crate::talk::Press),
 }
 
 pub fn call(interface: &'static str, method: &'static str, body: Body) -> Action {
@@ -258,6 +262,7 @@ pub struct Ui {
     pub focus: Option<Field>,
     pub task: Edit,
     pub event: Edit,
+    pub ask: Edit,
     /// The day chosen in the calendar; none: today.
     pub day: Option<Date>,
     /// The month on show, by its first day; none: the chosen day's.
@@ -293,6 +298,7 @@ impl Default for Ui {
             focus: None,
             task: Edit::new(TITLE_MOST),
             event: Edit::new(TITLE_MOST),
+            ask: Edit::new(ASK_MOST),
             day: None,
             month: None,
             scroll: HashMap::new(),
@@ -315,6 +321,7 @@ impl Default for Ui {
 
 /// isled takes no longer title.
 const TITLE_MOST: usize = 200;
+const ASK_MOST: usize = 4000;
 
 impl Ui {
     pub fn field(&mut self, field: Field) -> &mut Edit {
@@ -322,6 +329,7 @@ impl Ui {
             Field::Task => &mut self.task,
             Field::Event => &mut self.event,
             Field::Search => &mut self.search,
+            Field::Ask => &mut self.ask,
         }
     }
 
@@ -468,9 +476,13 @@ pub fn field_plain(c: &mut Draw, cx: &mut Cx, which: Field, rect: Rect, hint: &s
     let on = cx.ui.focus == Some(which);
     let lit = c.target(rect, Action::Type(which));
     c.fill(rect, 10.0, if lit || on { GREY } else { CARD }, 1.0);
-    let set = style(13.0, 400);
     let inner = Rect::new(rect.x + 10.0, rect.y, rect.w - 40.0, rect.h);
-    let edit = cx.ui.field(which);
+    typed(c, cx.ui.field(which), on, inner, style(13.0, 400), hint);
+}
+
+/// The words of `edit` in `inner`, its caret and what is selected while it has the keyboard (`on`).
+pub fn typed(c: &mut Draw, edit: &Edit, on: bool, inner: Rect, set: Style, hint: &str) {
+    let rect = inner;
     let text = edit.text().to_owned();
     let caret = c.measure(&text[..edit.caret()], set);
     // A longer line slides so its caret stays in sight.

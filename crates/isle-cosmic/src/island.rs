@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use isle_core::clock::{self, Moment};
+use isle_core::edit::Edit;
 use isle_core::motion::{Curve, Ease, Views, paced};
 use isle_core::pomodoro::Phase;
 use isle_core::shape::{Outline, Step};
@@ -23,18 +24,23 @@ use crate::bus::{Body, Call, Said};
 use crate::calls::Win;
 use crate::canvas::{Art, Canvas, GREEN, ORANGE, RED, Rect, Target, WHITE, figures, style};
 use crate::clipboard::{History, Put};
+use crate::deeds::Deed;
 use crate::files;
 use crate::model::{Code, Model, Share, SystemEvent};
 use crate::notes::{self, Kept, Rank};
 use crate::pages::shelf::{Flash, Tab};
 use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
 use crate::settings::{CosmicClock, Notices, OpenOn, Settings, Shape};
+use crate::talk::{Press, Talk};
+use crate::windows::Move;
 
+mod acts;
 mod agents;
+mod voice;
 
 /// The window, always this large: the island grows in it, so nothing is laid out by COSMIC while it moves.
 pub const WIDTH: f32 = 920.0;
-pub const HEIGHT: f32 = 376.0;
+pub const HEIGHT: f32 = 432.0;
 
 /// The closed notch, and the pill (the GNOME extension's in its top bar).
 const NOTCH: Look = Look::new(30.0, 10.0, 7.0, 0.0);
@@ -124,6 +130,8 @@ pub enum View {
     Closed,
     Alert,
     Open,
+    /// The assistant.
+    Voice,
 }
 
 /// The time, by both clocks.
@@ -309,6 +317,8 @@ enum Sign {
     Bars,
     Ring,
     TimeLeft,
+    /// The assistant at work.
+    Bot,
 }
 
 /// What the window is to do for the island.
@@ -330,6 +340,12 @@ pub enum Want {
     Show(isize),
     /// The microphone, muted or not.
     Mute(bool),
+    /// A window is to do this.
+    Make(isize, Move),
+    /// Read the text selected in this window.
+    Selected(isize),
+    /// Something outside the island, by its number.
+    Do(u64, Deed),
 }
 
 pub struct Island {
@@ -380,6 +396,10 @@ pub struct Island {
     /// What the open island's header takes (px).
     header: f32,
     agents: agents::Agents,
+    voice: voice::Voice,
+    acts: acts::Acts,
+    /// How wide and tall the assistant's panel is.
+    voice_size: (f32, f32),
     /// The assistant as alerts show it, and since when it moves.
     bot: isle_core::bot::Icon,
     bot_since: Option<Instant>,
@@ -473,6 +493,9 @@ impl Island {
         Self {
             model: Model::default(),
             agents: agents::Agents::default(),
+            voice: voice::Voice::new(&settings, now.steady),
+            acts: acts::Acts::default(),
+            voice_size: (NOTCH_LEAST, NOTCH_ALERT.height),
             bot: agents::bot(&settings),
             bot_since: None,
             settings,
@@ -533,6 +556,7 @@ impl Island {
         let before = std::mem::replace(&mut self.settings, settings);
         self.cosmic = cosmic;
         self.bot = agents::bot(&self.settings);
+        self.voice_set(&before, now);
         if self.model.service {
             self.greet();
             self.switch_agents(&before, now);
@@ -553,7 +577,7 @@ impl Island {
             "agy": set.usage_agy,
             "opencode": set.usage_opencode,
             "qwen": set.usage_qwen,
-            "assistant": false,
+            "assistant": set.voice_assistant,
             "warn": set.usage_warn,
             "critical": set.usage_critical,
         });
@@ -601,13 +625,20 @@ impl Island {
 
     /// Whether it is open with the keyboard in it: the pointer passing elsewhere doesn't take it away.
     pub fn kept(&self) -> bool {
-        self.view == View::Open && (self.held || self.focused)
+        match self.view {
+            View::Open => self.held || self.focused,
+            View::Voice => self.voice_types(),
+            _ => false,
+        }
     }
 
     pub fn keyboard(&self) -> Keyboard {
         match self.view() {
             View::Open if self.held && !self.focused => Keyboard::Now,
             View::Open => Keyboard::Click,
+            View::Voice if !self.voice_types() => Keyboard::None,
+            View::Voice if self.focused => Keyboard::Click,
+            View::Voice => Keyboard::Now,
             _ => Keyboard::None,
         }
     }
@@ -637,6 +668,7 @@ impl Island {
                     self.greet();
                 }
                 self.agents_anew(now);
+                self.voice_anew(now);
             }
             Said::Property(interface, name, json) => {
                 let before = (name == "NowPlaying").then(|| self.model.playing.clone());
@@ -655,6 +687,8 @@ impl Island {
                     ("Shelf1", "Items") => self.restock(),
                     ("Agents1", "Agents") => self.sync_agents(),
                     ("Share1", "State") => self.shared(&share, now),
+                    ("Assistant1", "State") => self.assistant_said(now),
+                    ("Assistant1", "History") => self.chat_changed(),
                     _ => {}
                 }
             }
@@ -703,6 +737,20 @@ impl Island {
             Said::Asking(request) => self.agent_asks(request, now),
             Said::Withdrawn(id) => self.withdrawn(id, now),
             Said::Hooked(ai, on, done) => self.hooked(ai, on, done, now),
+            Said::Voice(level) => self.voice_heard(level),
+            Said::Unasked(count, why) => self.unasked(count, why, now),
+            Said::Selected(text) => self.selected(&text, now),
+            Said::Did(id, outcome) => self.did(id, outcome, now),
+            Said::Notice(text, good) => {
+                let alert = alerts::of_assistant(text, "Isle Assistant".into(), good);
+                self.say(alert, now);
+            }
+            Said::Switched(ai, plan, picked, used) => {
+                let plan = if plan.is_empty() { ai } else { plan };
+                let title = format!("{picked} isn\u{2019}t on your {plan}");
+                let line = format!("{used} answers instead");
+                self.say(alerts::of_assistant(title, line, false), now);
+            }
             Said::Copied(copied) => {
                 let app = if self.app.is_empty() {
                     String::new()
@@ -761,6 +809,7 @@ impl Island {
                 }
             }
             Said::Saved(done) => self.say(alerts::of_saved(done), now),
+            Said::Toggle(name) if name == "assistant" => self.voice_key(now),
             Said::Toggle(name) => match pages::place(&name) {
                 Some((page, tab)) => {
                     if let Some(tab) = tab {
@@ -1047,7 +1096,7 @@ impl Island {
         if alert.disturbs() && (self.quiet)() {
             return;
         }
-        if alert.passes() && (self.covered || self.view() == View::Open) {
+        if alert.passes() && (self.covered || self.stands_open()) {
             return;
         }
         if let Some(shown) = self
@@ -1109,8 +1158,13 @@ impl Island {
         }
     }
 
+    /// Open, on a page or on the assistant.
+    fn stands_open(&self) -> bool {
+        matches!(self.view(), View::Open | View::Voice)
+    }
+
     fn next_alert(&mut self, now: &Now) {
-        if self.view() == View::Open || self.alert.is_some() || self.covered {
+        if self.stands_open() || self.alert.is_some() || self.covered {
             return;
         }
         let Some(alert) = self.waiting.pop_front() else {
@@ -1151,6 +1205,7 @@ impl Island {
                 self.next_alert(now);
             }
         } else {
+            self.close_voice(now);
             // Nobody sees them here: their terminals ask.
             self.pass(now, |_, _| true);
         }
@@ -1193,6 +1248,10 @@ impl Island {
     fn alert_over(&mut self, now: &Now) {
         if let Some(shown) = self.alert.take() {
             self.saw(&shown.alert.kind);
+            // Put away, a command is not to run.
+            if matches!(shown.alert.kind, Kind::Task(_)) && shown.answered.is_none() {
+                self.deny_unseen();
+            }
             if let Kind::Ask(id) = &shown.alert.kind {
                 self.unanswered(id);
             }
@@ -1238,6 +1297,7 @@ impl Island {
     }
 
     fn open(&mut self, page: Option<Page>, held: bool, now: &Now) {
+        self.close_voice(now);
         let shown = Page::shown(&self.settings, &self.model);
         let alert = self.alert.take().map(|shown| {
             self.calls.extend(shown.alert.seen.clone());
@@ -1277,6 +1337,7 @@ impl Island {
     }
 
     pub fn close(&mut self, now: &Now) {
+        self.close_voice(now);
         if self.view() != View::Open {
             return;
         }
@@ -1372,7 +1433,7 @@ impl Island {
         self.pointer = at;
         if came {
             self.closes = None;
-            if self.view() != View::Open && self.settings.open_on == OpenOn::Hover {
+            if !self.stands_open() && self.settings.open_on == OpenOn::Hover {
                 let held = self.alert.as_ref().is_some_and(|s| s.alert.holds());
                 if !held {
                     self.opens =
@@ -1387,6 +1448,9 @@ impl Island {
         }
         if left {
             self.opens = None;
+            if self.view() == View::Voice {
+                self.voice_left(now);
+            }
             if self.view() == View::Open && !self.held && self.seeking.is_none() {
                 self.closes = Some(now.steady + CLOSE_AFTER);
             }
@@ -1473,6 +1537,9 @@ impl Island {
                 match (hit, view) {
                     (Some(action), _) => self.act(action, now),
                     (None, View::Open) => self.ui.focus = None,
+                    // Read on, it stays.
+                    (None, View::Voice) => self.voice_stays(),
+                    (None, View::Closed) if self.voice_works() => self.reopen_voice(false, now),
                     (None, _) => match self.alert.as_ref().map(|shown| &shown.alert.kind) {
                         Some(Kind::Note(id)) => {
                             let id = *id;
@@ -1480,7 +1547,8 @@ impl Island {
                             self.act(Action::OpenNote(id), now);
                         }
                         // It is answered, not opened.
-                        Some(Kind::Ask(_)) => {}
+                        Some(Kind::Ask(_) | Kind::Task(_)) => {}
+                        Some(Kind::Reply) => self.reopen_voice(false, now),
                         _ => self.open(None, false, now),
                     },
                 }
@@ -1504,6 +1572,9 @@ impl Island {
 
     /// The wheel or two fingers, `by` px down.
     pub fn scroll(&mut self, by: f32, notch: bool, now: &Now) {
+        if self.view() == View::Voice {
+            return self.voice_scrolls(by);
+        }
         if self.view() != View::Open {
             return;
         }
@@ -1672,6 +1743,7 @@ impl Island {
                     self.alert_over(now);
                 }
             }
+            Action::Talk(press) => self.talked(press, now),
             Action::CopyLink => {
                 let fix = self.model.share.firewall.clone();
                 let words = fix.unwrap_or_else(|| self.model.code.url.clone());
@@ -1735,7 +1807,7 @@ impl Island {
                 let day = self.ui.selected(now.wall.date()).to_string();
                 self.call("Calendar1", "Add", Body::Texts(day, text));
             }
-            Field::Search => return,
+            Field::Search | Field::Ask => return,
         }
         self.ui.field(field).clear();
         // The new one is at the end.
@@ -1748,6 +1820,13 @@ impl Island {
     pub fn focus(&mut self, on: bool, now: &Now) {
         self.focused = on;
         if !on {
+            if self.view() == View::Voice {
+                // Given back as it answered, it stays to be read; taken, it goes.
+                if self.voice_types() {
+                    self.close_voice(now);
+                }
+                return;
+            }
             self.ui.focus = None;
             if self.held {
                 self.close(now);
@@ -1758,6 +1837,10 @@ impl Island {
     }
 
     pub fn key(&mut self, key: Key, now: &Now) {
+        if self.view() == View::Voice {
+            self.voice_typed(key, now);
+            return self.tick(now);
+        }
         if self.view() != View::Open {
             return;
         }
@@ -1799,24 +1882,7 @@ impl Island {
         if key == Key::Enter {
             return self.enter(field, now);
         }
-        let edit = self.ui.field(field);
-        match key {
-            Key::Left { word, extend } => edit.left(word, extend),
-            Key::Right { word, extend } => edit.right(word, extend),
-            Key::Home { extend } => edit.home(extend),
-            Key::End { extend } => edit.end(extend),
-            Key::Backspace { word } => {
-                edit.backspace(word);
-            }
-            Key::Delete { word } => {
-                edit.delete(word);
-            }
-            Key::All => edit.select_all(),
-            Key::Typed(text) => {
-                edit.insert(&text);
-            }
-            _ => {}
-        }
+        edited(self.ui.field(field), key);
         if field == Field::Search {
             self.ui.scroll.remove(&Page::Shelf);
             self.ui.chosen = self.ui.chosen.and(Some(0));
@@ -1878,8 +1944,13 @@ impl Island {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now.steady);
         self.follow_call(now);
         self.tick_agents(now);
+        self.tick_voice(now);
         if due(self.opens) {
-            self.open(None, false, now);
+            if self.voice_works() && self.view() == View::Closed {
+                self.reopen_voice(true, now);
+            } else {
+                self.open(None, false, now);
+            }
         }
         if let Some((page, _)) = self.resting.filter(|(_, at)| due(Some(*at))) {
             self.resting = None;
@@ -1970,9 +2041,19 @@ impl Island {
         let in_ms = |ms: i64| now.steady + Duration::from_millis(ms.max(1) as u64);
         let resting = self.resting.map(|(_, at)| at);
         let agents = self.agents_due();
-        for when in [self.opens, self.closes, self.song, resting, agents]
-            .into_iter()
-            .flatten()
+        let voice = self.voice_due();
+        let moves = self.voice_moves(view, now).filter(|_| seen);
+        for when in [
+            self.opens,
+            self.closes,
+            self.song,
+            resting,
+            agents,
+            voice,
+            moves,
+        ]
+        .into_iter()
+        .flatten()
         {
             by(when);
         }
@@ -2082,6 +2163,11 @@ impl Island {
                 }
                 look
             }
+            (View::Voice, notch) => {
+                let mut look = if notch { NOTCH_OPEN } else { PILL_OPEN };
+                look.height = self.voice_size.1;
+                look
+            }
             (View::Open, notch) => {
                 let mut look = if notch { NOTCH_OPEN } else { PILL_OPEN };
                 look.height += self.taller(self.ui.page);
@@ -2105,7 +2191,7 @@ impl Island {
     /// `itself`: not a copy on another display, which stays closed while the island is open.
     pub fn draw(&mut self, face: &mut Face, itself: bool, scale: f32, now: &Now) -> (Rect, Next) {
         let view = match self.view {
-            View::Open if !itself => View::Closed,
+            View::Open | View::Voice if !itself => View::Closed,
             view => view,
         };
         let still = self.settings.reduce_motion;
@@ -2157,12 +2243,20 @@ impl Island {
         self.move_bot(now);
         let moves = face.springs.step(width, look, now.steady, still);
 
+        if view == View::Voice || self.voice_works() {
+            self.move_voice(now);
+        }
+
         let mut views = Vec::new();
         face.views.each_into(now.steady, &mut views);
         for (view, alpha, y, _) in views {
             canvas.alpha = alpha as f32;
             canvas.shift = (0.0, y as f32 + face.springs.gap.value as f32);
             if canvas.alpha > 0.0 {
+                if view == View::Voice {
+                    let light = &self.voice.talk.light;
+                    light.draw(canvas.layer, &face.outline(), scale, canvas.alpha, still);
+                }
                 self.draw_view(&mut canvas, view, now);
             }
         }
@@ -2209,6 +2303,10 @@ impl Island {
             View::Open => {
                 self.header = self.header_width(c, now);
                 self.open_width()
+            }
+            View::Voice => {
+                self.voice_size = with_talk(self, now, |_, talk, cx| talk.size(c, cx));
+                self.voice_size.0
             }
             View::Alert => match &mut self.alert {
                 Some(shown) => {
@@ -2266,7 +2364,12 @@ impl Island {
         } else {
             0.0
         };
-        (12.0 + tabs + name + 12.0 + extra + day + time + GEAR + INSET).ceil()
+        let spark = if self.settings.voice_assistant {
+            GEAR
+        } else {
+            0.0
+        };
+        (12.0 + tabs + name + 12.0 + extra + day + time + spark + GEAR + INSET).ceil()
     }
 
     fn date_and_time(&self, now: &Now) -> (String, String) {
@@ -2341,6 +2444,7 @@ impl Island {
     fn signs(&self) -> (Option<Sign>, Vec<Sign>) {
         let call = &self.model.call;
         let on = [
+            (self.voice_works(), Sign::Bot, Sign::Bot),
             (call.on(), Sign::Phone, Sign::CallTime),
             (self.model.playing.shows(), Sign::Cover, Sign::Bars),
             (self.timing().is_some(), Sign::Ring, Sign::TimeLeft),
@@ -2353,7 +2457,7 @@ impl Island {
         if call.on() && call.muted() {
             right.insert(0, Sign::Muted);
         }
-        if right.is_empty() || *first == Sign::Cover {
+        if *first != Sign::Bot && (right.is_empty() || *first == Sign::Cover) {
             right.insert(0, *own);
         }
         let beside = *first == Sign::Phone && !right.contains(&Sign::CallTime);
@@ -2422,6 +2526,10 @@ impl Island {
         let middle = x + SIGN / 2.0;
         match sign {
             Sign::Unseen => c.dot(x + UNSEEN / 2.0, cy, UNSEEN, WHITE, 1.0),
+            Sign::Bot => {
+                let face = Rect::round(middle, cy, SIGN + 2.0, SIGN + 2.0);
+                crate::bots::draw(c, &self.voice.talk.light.bot, face);
+            }
             Sign::Phone => c.icon("phone-fill", middle, cy, 16.0, GREEN, 1.0),
             Sign::PhoneTime => {
                 self.draw_sign(c, Sign::Phone, x, cy, now);
@@ -2468,6 +2576,11 @@ impl Island {
                 }
             }
             View::Open => self.draw_open(c, now),
+            View::Voice => {
+                let (width, height) = self.voice_size;
+                let area = Rect::new((WIDTH - width) / 2.0, 0.0, width, height);
+                with_talk(self, now, |_, talk, cx| talk.draw(c, cx, area));
+            }
         }
     }
 
@@ -2628,7 +2741,14 @@ impl Island {
             WHITE,
             if lit { 1.0 } else { 0.6 },
         );
-        let right = right - GEAR;
+        let mut right = right - GEAR;
+        if self.settings.voice_assistant {
+            let spark = Rect::new(right - 21.0, cy - 13.0, 26.0, 26.0);
+            let lit = c.target(spark, Action::Talk(Press::Open));
+            let alpha = if lit { 1.0 } else { 0.6 };
+            c.icon("sparkle-symbolic", spark.cx(), cy, 16.0, WHITE, alpha);
+            right -= GEAR;
+        }
         let (day, time) = self.date_and_time(now);
         let wide = c.ending(&time, figures(13.0, 600), right, cy, WHITE, 1.0);
         let wide =
@@ -2658,25 +2778,64 @@ fn lasts(flash: &Flash) -> Duration {
     }
 }
 
+/// `key` typed into `edit`.
+fn edited(edit: &mut Edit, key: Key) {
+    match key {
+        Key::Left { word, extend } => edit.left(word, extend),
+        Key::Right { word, extend } => edit.right(word, extend),
+        Key::Home { extend } => edit.home(extend),
+        Key::End { extend } => edit.end(extend),
+        Key::Backspace { word } => {
+            edit.backspace(word);
+        }
+        Key::Delete { word } => {
+            edit.delete(word);
+        }
+        Key::All => edit.select_all(),
+        Key::Typed(text) => {
+            edit.insert(&text);
+        }
+        _ => {}
+    }
+}
+
+/// What the pages draw from: all of the island but the assistant's panel, which draws itself.
+macro_rules! cx {
+    ($island:ident, $now:ident, $hours:ident) => {
+        Cx {
+            model: &$island.model,
+            settings: &$island.settings,
+            ui: &mut $island.ui,
+            hours: $hours,
+            first_weekday: $island.cosmic.first_weekday,
+            now: $now.steady,
+            now_ms: $now.ms(),
+            at: $now.moment(),
+            today: $now.wall.date(),
+            tz: $now.wall.time_zone(),
+            kept: &$island.kept,
+            bot: &$island.bot,
+            looks: &$island.looks,
+            previews: &$island.previews,
+        }
+    };
+}
+
+/// Runs `f` with the assistant's panel and what it draws from.
+fn with_talk<R>(
+    island: &mut Island,
+    now: &Now,
+    f: impl FnOnce(Instant, &mut Talk, &mut Cx) -> R,
+) -> R {
+    let hours = island.settings.hours(island.cosmic);
+    let mut cx = cx!(island, now, hours);
+    f(now.steady, &mut island.voice.talk, &mut cx)
+}
+
 /// Runs `f` with what the pages draw from.
 fn with_cx<R>(island: &mut Island, now: &Now, f: impl FnOnce(Instant, &mut Cx) -> R) -> R {
     let hours = island.settings.hours(island.cosmic);
-    let mut cx = Cx {
-        model: &island.model,
-        settings: &island.settings,
-        ui: &mut island.ui,
-        hours,
-        first_weekday: island.cosmic.first_weekday,
-        now: now.steady,
-        now_ms: now.ms(),
-        at: now.moment(),
-        today: now.wall.date(),
-        tz: now.wall.time_zone(),
-        kept: &island.kept,
-        bot: &island.bot,
-        looks: &island.looks,
-        previews: &island.previews,
-    };
+    let mut cx = cx!(island, now, hours);
     f(now.steady, &mut cx)
 }
 
@@ -3961,5 +4120,269 @@ mod tests {
         let cosmic = island.cosmic;
         island.set(off, cosmic, &at(21_000));
         assert_eq!(hooks(&mut island), [flag("claude", false)]);
+    }
+
+    // The assistant.
+
+    fn said(island: &mut Island, json: &str, now: &Now) {
+        told(island, "Assistant1", "State", json.into(), now);
+    }
+
+    fn methods(island: &mut Island) -> Vec<&'static str> {
+        island.calls().iter().map(|call| call.method).collect()
+    }
+
+    fn typed_to(island: &mut Island, words: &str, now: &Now) {
+        island.key(Key::Typed(words.into()), now);
+    }
+
+    fn talks(settings: Settings) -> OnDisplay {
+        let mut island = island(settings);
+        said(&mut island, r#"{"phase":"idle","turn":3,"step":5}"#, &at(0));
+        island.calls();
+        island
+    }
+
+    fn deeds(island: &mut Island) -> Vec<(u64, Deed)> {
+        let wants = island.wants().into_iter();
+        wants
+            .filter_map(|want| match want {
+                Want::Do(id, deed) => Some((id, deed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const CHAT: &str = r#"[{"role":"user","text":"What is on today?","spoken":true,"at":1798999400000},
+        {"role":"assistant","text":"Dinner with Mo at **20:00**, and it is bin day.","at":1798999404000},
+        {"role":"user","text":"Install the GNU image editor for me please, and tell me once it is there so that I can open it","at":1798999500000},
+        {"role":"command","command":"flatpak install -y flathub org.gimp.GIMP","status":"done","at":1798999540000},
+        {"role":"assistant","text":"GIMP is installed. Two things:\n- it is in the *Graphics* group\n- `flatpak run org.gimp.GIMP` starts it too","at":1798999560000}]"#;
+
+    #[test]
+    fn the_assistant_listens_thinks_and_answers() {
+        let mut island = talks(Settings::default());
+        settle(&mut island, 0, "voice-0");
+        island.hear(Said::Toggle("assistant".into()), &at(5000));
+        assert_eq!(island.view(), View::Voice);
+        assert_eq!(island.keyboard(), Keyboard::Now);
+        island.focus(true, &at(5010));
+        assert!(methods(&mut island).contains(&"Listen"));
+        said(
+            &mut island,
+            r#"{"phase":"listening","turn":3,"step":5}"#,
+            &at(5100),
+        );
+        for i in 0..20 {
+            island.hear(Said::Voice(0.7), &at(5100 + i * 40));
+            island.draw_once(&at(5100 + i * 40));
+        }
+        let ms = settle(&mut island, 6000, "voice-1-listens");
+        said(
+            &mut island,
+            r#"{"phase":"thinking","heard":"What is on my calendar today?","activity":"Reading your calendar","turn":3,"step":5}"#,
+            &at(ms),
+        );
+        for i in 0..40 {
+            island.draw_once(&at(ms + i * 40));
+        }
+        settle(&mut island, ms + 1600, "voice-2-thinks");
+        let ms = ms + 2500;
+        said(
+            &mut island,
+            r#"{"phase":"reply","heard":"What is on my calendar today?","reply":"**Dinner with Mo** at 20:00, and it is bin day: `put the bins out` before you leave. Tomorrow is free until the dentist next week.","turn":4,"step":5}"#,
+            &at(ms),
+        );
+        assert_eq!(island.keyboard(), Keyboard::None);
+        // The keyboard going back to its app doesn't close it; reading time does.
+        island.focus(false, &at(ms + 10));
+        assert_eq!(island.view(), View::Voice);
+        settle(&mut island, ms + 20, "voice-3-answers");
+        island.tick(&at(ms + 9000));
+        assert_eq!(island.view(), View::Closed);
+        assert!(methods(&mut island).contains(&"End"));
+    }
+
+    #[test]
+    fn a_request_is_typed_and_its_actions_are_done_in_turn() {
+        let mut island = talks(Settings::default());
+        island.hear(Said::Toggle("home".into()), &at(0));
+        settle(&mut island, 0, "voice-4-home");
+        press(&mut island, |a| *a == Action::Talk(Press::Open), &at(4000));
+        island.focus(true, &at(4010));
+        assert!(methods(&mut island).contains(&"Warm"));
+        settle(&mut island, 4020, "voice-5-types");
+        typed_to(&mut island, "Turn it down and next song", &at(8000));
+        settle(&mut island, 8010, "voice-6-typed");
+        island.key(Key::Enter, &at(12000));
+        let calls = island.calls();
+        let asked = calls.iter().find(|call| call.method == "Ask").unwrap();
+        let Body::Request { words, context, .. } = &asked.body else {
+            panic!()
+        };
+        assert_eq!(words.as_deref(), Some("Turn it down and next song"));
+        let context: serde_json::Value = serde_json::from_str(context).unwrap();
+        assert_eq!(context["provider"], "auto");
+        assert!(context["notifications"].is_null());
+        assert!(!context["actions"].to_string().contains("arrange"));
+        let acting = r#"{"phase":"acting","turn":3,"step":6,"actions":[
+            {"type":"volume","command":"down"},{"type":"media","command":"next"},{"type":"arrange"}]}"#;
+        said(&mut island, acting, &at(12100));
+        let first = deeds(&mut island);
+        assert_eq!(first[0].1, Deed::Volume(crate::deeds::Level::By(-10.0)));
+        assert_eq!(first.len(), 1, "one after the other");
+        // Said again, it is not done again.
+        said(&mut island, acting, &at(12110));
+        island.hear(Said::Did(first[0].0, crate::deeds::done("")), &at(12200));
+        let second = deeds(&mut island);
+        assert!(matches!(&second[..], [(_, Deed::Isled(call))] if call.method == "Next"));
+        island.calls();
+        let no = crate::deeds::failed("nothing plays");
+        island.hear(Said::Did(second[0].0, no), &at(12300));
+        let calls = island.calls();
+        let Some(Body::Results(6, json)) = calls.last().map(|call| call.body.clone()) else {
+            panic!("{calls:?}")
+        };
+        let results: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[1]["detail"], "nothing plays");
+        assert_eq!(results[2]["ok"], false);
+    }
+
+    #[test]
+    fn closed_at_work_it_answers_in_an_alert() {
+        let mut island = talks(Settings::default());
+        island.hear(Said::Toggle("assistant".into()), &at(0));
+        island.focus(true, &at(5));
+        typed_to(&mut island, "Hi", &at(10));
+        assert!(methods(&mut island).contains(&"Cancel"));
+        island.key(Key::Enter, &at(20));
+        said(
+            &mut island,
+            r#"{"phase":"thinking","turn":3,"step":5}"#,
+            &at(30),
+        );
+        island.key(Key::Escape, &at(40));
+        assert_eq!(island.view(), View::Closed);
+        settle(&mut island, 50, "voice-7-busy");
+        said(
+            &mut island,
+            r#"{"phase":"reply","reply":"Hello **there**","turn":4,"step":5}"#,
+            &at(5000),
+        );
+        assert_eq!(island.view(), View::Alert);
+        settle(&mut island, 5010, "voice-8-alert");
+        island.point(Some((WIDTH / 2.0, 6.0)), &at(8000));
+        island.press(Button::Left, &at(8000));
+        assert_eq!(island.view(), View::Voice);
+        assert_eq!(island.keyboard(), Keyboard::None);
+    }
+
+    #[test]
+    fn a_command_runs_only_once_its_user_says_so() {
+        let mut island = talks(Settings::default());
+        island.hear(Said::Toggle("assistant".into()), &at(0));
+        island.focus(true, &at(5));
+        typed_to(&mut island, "Clean up", &at(10));
+        island.key(Key::Enter, &at(20));
+        let user = crate::deeds::User::read().unwrap();
+        let action = crate::deeds::tests::shown("rm -r ~/.cache/thumbnails", &user);
+        let card = |status: &str| {
+            format!(
+                r#""card":{{"id":"7","command":"rm -r ~/.cache/thumbnails","why":"Empty the thumbnails kept",
+                "detail":"They are made again as needed","risks":["removes"],"status":"{status}",
+                "output":"removed one\nremoved two","seconds":4,"stop":["systemctl","--user","stop","isle-run-7"]}}"#
+            )
+        };
+        let acting = format!(
+            r#"{{"phase":"acting","turn":3,"step":6,"actions":[{action}],{}}}"#,
+            card("waiting")
+        );
+        said(&mut island, &acting, &at(100));
+        settle(&mut island, 110, "voice-9-card");
+        // A key meant for something else doesn't start it.
+        assert!(deeds(&mut island).is_empty());
+        island.key(Key::Enter, &at(300));
+        assert!(deeds(&mut island).is_empty());
+        island.key(Key::Enter, &at(4000));
+        let run = deeds(&mut island);
+        assert!(matches!(&run[..], [(_, Deed::Run(_))]), "{run:?}");
+        let running = format!(
+            r#"{{"phase":"thinking","turn":3,"step":6,{}}}"#,
+            card("running")
+        );
+        said(&mut island, &running, &at(4100));
+        settle(&mut island, 4110, "voice-10-runs");
+
+        // Closed, the next one is asked about in an alert, and denied by being put away.
+        island.key(Key::Escape, &at(8000));
+        assert_eq!(island.view(), View::Closed);
+        island.calls();
+        let next = acting.replace(r#""step":6"#, r#""step":7"#);
+        said(&mut island, &next, &at(8100));
+        island.hear(
+            Said::Did(run[0].0, crate::deeds::done("started")),
+            &at(8110),
+        );
+        assert_eq!(island.view(), View::Alert);
+        settle(&mut island, 8120, "voice-11-asks");
+        island.press(Button::Right, &at(12000));
+        let calls = island.calls();
+        assert!(deeds(&mut island).is_empty());
+        let denied = calls.iter().any(|call| match &call.body {
+            Body::Results(7, json) => json.contains("denied"),
+            _ => false,
+        });
+        assert!(denied, "{calls:?}");
+    }
+
+    #[test]
+    fn the_conversation_opens_over_it() {
+        let mut island = talks(Settings::default());
+        told(&mut island, "Assistant1", "History", CHAT.into(), &at(0));
+        island.hear(Said::Toggle("home".into()), &at(0));
+        settle(&mut island, 0, "voice-12-home");
+        press(&mut island, |a| *a == Action::Talk(Press::Open), &at(3000));
+        settle(&mut island, 3010, "voice-13-chat");
+        press(
+            &mut island,
+            |a| matches!(a, Action::Talk(Press::Copy(..))),
+            &at(6000),
+        );
+        assert!(matches!(island.wants()[..], [Want::Put(Put::Text(_))]));
+        island.scroll(-80.0, false, &at(6010));
+        settle(&mut island, 6020, "voice-14-copied");
+        press(&mut island, |a| *a == Action::Talk(Press::New), &at(8000));
+        assert!(methods(&mut island).contains(&"NewChat"));
+        settle(&mut island, 8010, "voice-15-new");
+        press(&mut island, |a| *a == Action::Talk(Press::Undo), &at(10000));
+        assert!(methods(&mut island).contains(&"UndoNewChat"));
+    }
+
+    #[test]
+    fn what_is_missing_is_put_right_from_the_island() {
+        let mut island = talks(Settings::default());
+        island.hear(Said::Toggle("assistant".into()), &at(0));
+        said(
+            &mut island,
+            r#"{"phase":"error","error":"Claude is signed out","hint":"Sign in, then ask again.","sign_in":true,"provider":"claude","turn":3,"step":5}"#,
+            &at(100),
+        );
+        settle(&mut island, 110, "voice-16-error");
+        press(
+            &mut island,
+            |a| *a == Action::Talk(Press::SignIn),
+            &at(3000),
+        );
+        assert!(
+            matches!(&deeds(&mut island)[..], [(_, Deed::SignIn { ai, .. })] if ai == "claude")
+        );
+        // With the assistant off there is no way to it.
+        let mut off = talks(Settings {
+            voice_assistant: false,
+            ..Settings::default()
+        });
+        off.hear(Said::Toggle("assistant".into()), &at(0));
+        assert_eq!(off.view(), View::Closed);
     }
 }

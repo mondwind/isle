@@ -23,6 +23,33 @@ use crate::protocols::toplevel_info::zcosmic_toplevel_info_v1::ZcosmicToplevelIn
 use crate::protocols::toplevel_management::zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1;
 use crate::window::{Extra, Window};
 
+/// What a window can be made to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Move {
+    Focus,
+    Close,
+    Minimize,
+    Maximize,
+    Unmaximize,
+    Fullscreen,
+    Unfullscreen,
+}
+
+impl Move {
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "focus" => Self::Focus,
+            "close" => Self::Close,
+            "minimize" => Self::Minimize,
+            "maximize" => Self::Maximize,
+            "unmaximize" => Self::Unmaximize,
+            "fullscreen" => Self::Fullscreen,
+            "unfullscreen" => Self::Unfullscreen,
+            _ => return None,
+        })
+    }
+}
+
 struct Other {
     handle: ExtForeignToplevelHandleV1,
     cosmic: Option<ZcosmicToplevelHandleV1>,
@@ -95,12 +122,27 @@ impl Windows {
 
     /// Brings the window `list` calls `id` to the front.
     pub fn show(&self, id: isize, seat: &WlSeat) {
+        self.make(id, Move::Focus, seat);
+    }
+
+    /// The window `list` calls `id` is to do this.
+    pub fn make(&self, id: isize, does: Move, seat: &WlSeat) {
         let window = self.all.iter().find(|other| other.id == id);
-        if let (Some(manager), Some(handle)) = (
+        let (Some(manager), Some(handle)) = (
             &self.manager,
             window.and_then(|other| other.cosmic.as_ref()),
-        ) {
-            manager.activate(handle, seat);
+        ) else {
+            return;
+        };
+        match does {
+            Move::Focus => manager.activate(handle, seat),
+            Move::Close => manager.close(handle),
+            Move::Minimize => manager.set_minimized(handle),
+            Move::Maximize => manager.set_maximized(handle),
+            Move::Unmaximize => manager.unset_maximized(handle),
+            // On the display it is on.
+            Move::Fullscreen => manager.set_fullscreen(handle, None),
+            Move::Unfullscreen => manager.unset_fullscreen(handle),
         }
     }
 
