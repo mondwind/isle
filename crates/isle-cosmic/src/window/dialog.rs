@@ -80,9 +80,10 @@ impl Dialog {
         self.stale = true;
     }
 
-    /// What each AI's plan allows.
-    pub fn models(&mut self, models: &HashMap<String, Catalog>) {
-        if self.prefs.models != *models {
+    /// What each AI's plan allows, and whether there can be glass.
+    pub fn knows(&mut self, models: &HashMap<String, Catalog>, blurs: bool) {
+        if self.prefs.models != *models || self.prefs.blurs != blurs {
+            self.prefs.blurs = blurs;
             self.prefs.models.clone_from(models);
             self.stale = true;
         }

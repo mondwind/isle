@@ -16,7 +16,10 @@ use isle_core::shape::{Outline, Step};
 use isle_core::spring::{Spring, frame_step, gentle};
 use isle_core::{motion, timer};
 use jiff::ZonedDateTime;
-use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
+use tiny_skia::{
+    FillRule, GradientStop, LinearGradient, Mask, Paint, PathBuilder, Pixmap, SpreadMode, Stroke,
+    Transform,
+};
 
 use crate::alerts::{self, Alert, Kind, Moving};
 use crate::apps::{self, Looks, Timing};
@@ -31,7 +34,7 @@ use crate::monitor::{self, Wanted};
 use crate::notes::{self, Kept, Rank};
 use crate::pages::shelf::{Flash, Tab};
 use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
-use crate::settings::{CosmicClock, Notices, OpenOn, Settings, Shape};
+use crate::settings::{CosmicClock, Notices, OpenOn, Settings, Shape, Theme};
 use crate::talk::{Press, Talk};
 use crate::windows::Move;
 
@@ -363,6 +366,8 @@ struct Samples {
 
 pub struct Island {
     pub model: Model,
+    /// Whether the desktop blurs what is behind the island: without that there is no glass.
+    pub blurs: bool,
     settings: Settings,
     cosmic: CosmicClock,
     ui: Ui,
@@ -436,6 +441,12 @@ pub struct Island {
     chime: bool,
 }
 
+/// The glass's own colour (theme.js), and how thick it is at least and at most: thicker than GNOME's, whose blur holds
+/// a light backdrop darker by itself. White words read on the least over a white page.
+const SMOKE: [f32; 3] = [0.031, 0.039, 0.051];
+const THIN: f32 = 0.6;
+const THICK: f32 = 0.9;
+
 /// The island as one display shows it: how far it has grown there, and its picture at that display's scale. What it
 /// says is the same on each; only one of them, the island itself, opens.
 pub struct Face {
@@ -463,6 +474,43 @@ impl Face {
         }
     }
 
+    /// The light glass catches along its edge, most from the upper left.
+    fn shine(&self, layer: &mut Pixmap, scale: f32) {
+        let outline = self.outline();
+        let Some(path) = path(&outline) else { return };
+        let (l, t, r, b) = outline.bounds();
+        let point = |x: f64, y: f64| tiny_skia::Point::from_xy(x as f32, y as f32);
+        let lit = |at: f32, alpha: f32| {
+            let white = tiny_skia::Color::from_rgba(1.0, 1.0, 1.0, alpha);
+            GradientStop::new(at, white.unwrap_or(tiny_skia::Color::TRANSPARENT))
+        };
+        let shader = LinearGradient::new(
+            point(l, t),
+            point(r, b),
+            vec![lit(0.0, 0.42), lit(0.5, 0.12), lit(1.0, 0.26)],
+            SpreadMode::Pad,
+            Transform::identity(),
+        );
+        let Some(shader) = shader else { return };
+        let paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        // Half of it lies outside, where nothing shows.
+        let stroke = Stroke {
+            width: 2.0,
+            ..Stroke::default()
+        };
+        let at = Transform::from_scale(scale, scale);
+        layer.stroke_path(&path, &paint, &stroke, at, None);
+        // A notch has no edge at the screen's.
+        if !self.pill {
+            let row = layer.width() as usize * 4 * scale.ceil() as usize;
+            layer.data_mut()[..row].fill(0);
+        }
+    }
+
     fn outline(&self) -> Outline {
         let s = &self.springs;
         let (middle, half) = (f64::from(WIDTH) / 2.0, s.width.value / 2.0);
@@ -477,9 +525,41 @@ impl Face {
         }
     }
 
-    /// The island as the display takes it: black in its outline, what was drawn on top, nothing round it. `into` is
-    /// the window's pixels (`stride` bytes a row); only `part` of it (px) is written.
-    pub fn put(&self, into: &mut [u8], stride: usize, part: [u32; 4]) {
+    /// The parts of the window (`x, y, w, h`) that lie all inside the outline: glass has what is behind them blurred.
+    pub fn whole(&self, scale: f32) -> Vec<[i32; 4]> {
+        let mut all: Vec<[i32; 4]> = Vec::new();
+        let Some(mask) = &self.mask else {
+            return all;
+        };
+        let (wide, tall) = (mask.width() as usize, mask.height() as usize);
+        for y in 0..HEIGHT as i32 {
+            let row = ((y as f32 + 0.5) * scale) as usize;
+            if row >= tall {
+                break;
+            }
+            let row = &mask.data()[row * wide..][..wide];
+            let (Some(first), Some(last)) = (
+                row.iter().position(|cover| *cover > 250),
+                row.iter().rposition(|cover| *cover > 250),
+            ) else {
+                continue;
+            };
+            let left = (first as f32 / scale).ceil() as i32;
+            let right = ((last + 1) as f32 / scale).floor() as i32;
+            match all.last_mut() {
+                Some([x, top, w, h]) if (*x, *w) == (left, right - left) && *top + *h == y => {
+                    *h += 1
+                }
+                _ if right > left => all.push([left, y, right - left, 1]),
+                _ => {}
+            }
+        }
+        all
+    }
+
+    /// The island as the display takes it: black in its outline, or `smoke` that thick, what was drawn on top, nothing
+    /// round it. `into` is the window's pixels (`stride` bytes a row); only `part` of it (px) is written.
+    pub fn put(&self, into: &mut [u8], stride: usize, part: [u32; 4], smoke: Option<f32>) {
         let (Some(layer), Some(mask)) = (&self.layer, &self.mask) else {
             return;
         };
@@ -490,6 +570,18 @@ impl Face {
             let row = &mut into[y * stride..][..width * 4];
             let from = &layer.data()[y * width * 4..][..width * 4];
             let cover = &mask.data()[y * width..][..width];
+            if let Some(smoke) = smoke {
+                let of = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                for x in l..r {
+                    let px = [0, 1, 2, 3].map(|i| f32::from(from[x * 4 + i]) / 255.0);
+                    let share = f32::from(cover[x]) / 255.0;
+                    let left = (1.0 - px[3]) * smoke;
+                    let rgb = [0, 1, 2].map(|i| of((px[i] + SMOKE[i] * left) * share));
+                    let whole = of((px[3] + left) * share);
+                    row[x * 4..x * 4 + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], whole]);
+                }
+                continue;
+            }
             for x in l..r {
                 let share = u32::from(cover[x]);
                 let of = |c: u8| ((u32::from(c) * share + 127) / 255) as u8;
@@ -506,6 +598,7 @@ impl Island {
         motion::set_motion_time(settings.island_motion_ms);
         Self {
             model: Model::default(),
+            blurs: false,
             agents: agents::Agents::default(),
             voice: voice::Voice::new(&settings, now.steady),
             acts: acts::Acts::default(),
@@ -2207,6 +2300,13 @@ impl Island {
 
     // Drawing.
 
+    /// How thick the glass's smoke is; none: the island is black.
+    pub fn smoke(&self) -> Option<f32> {
+        let glass = self.settings.island_theme == Theme::Glass && self.blurs;
+        let tint = self.settings.glass_tint.min(100) as f32 / 100.0;
+        glass.then_some(THIN + (THICK - THIN) * tint)
+    }
+
     fn look(&self, view: View) -> Look {
         let notch = self.settings.island_shape == Shape::Notch;
         match (view, notch) {
@@ -2280,6 +2380,10 @@ impl Island {
             .filter(|(_, ease, _)| !ease.done(now.steady));
 
         layer.fill(tiny_skia::Color::TRANSPARENT);
+        let glass = self.smoke().is_some();
+        if glass {
+            face.shine(&mut layer, scale);
+        }
         let mut targets = Vec::new();
         let mut art = self.art.take().unwrap_or_else(Art::new);
         let mut canvas = Canvas {
@@ -2291,6 +2395,7 @@ impl Island {
             shift: (0.0, 0.0),
             alpha: 1.0,
             clip: None,
+            glass,
         };
 
         // It may only be known as tall as it is once it is laid out.
@@ -2311,7 +2416,14 @@ impl Island {
             if canvas.alpha > 0.0 {
                 if view == View::Voice {
                     let light = &self.voice.talk.light;
-                    light.draw(canvas.layer, &face.outline(), scale, canvas.alpha, still);
+                    light.draw(
+                        canvas.layer,
+                        &face.outline(),
+                        scale,
+                        canvas.alpha,
+                        still,
+                        glass,
+                    );
                 }
                 self.draw_view(&mut canvas, view, now);
             }
@@ -3070,7 +3182,7 @@ mod tests {
             );
             assert!(bounds.bottom() <= HEIGHT, "{name}: {bounds:?}");
             if !next.frame {
-                keep(&shown.face, name);
+                keep(&shown.face, shown.island.smoke(), name);
                 return at_ms;
             }
             at_ms += 8;
@@ -3087,13 +3199,13 @@ mod tests {
         }
     }
 
-    fn keep(face: &Face, name: &str) {
+    fn keep(face: &Face, smoke: Option<f32>, name: &str) {
         let Some(folder) = std::env::var_os("ISLE_PICTURES") else {
             return;
         };
         let (w, h) = ((WIDTH * 2.0) as u32, (HEIGHT * 2.0) as u32);
         let mut pixels = vec![0; (w * h * 4) as usize];
-        face.put(&mut pixels, w as usize * 4, [0, 0, w, h]);
+        face.put(&mut pixels, w as usize * 4, [0, 0, w, h], smoke);
         let mut picture = Pixmap::new(w, h).unwrap();
         picture.fill(tiny_skia::Color::from_rgba8(70, 95, 130, 255));
         for (to, px) in picture
@@ -4047,7 +4159,7 @@ mod tests {
         );
         assert_eq!(resolved(&mut island), [answer("1", "always")]);
         island.draw_once(&at(ms + 5200));
-        keep(&island.face, "agent-allowed");
+        keep(&island.face, island.island.smoke(), "agent-allowed");
         island.point(None, &at(ms + 5300));
         island.tick(&at(ms + 6000));
         assert_eq!(island.view(), View::Closed);
@@ -4066,7 +4178,7 @@ mod tests {
         );
         assert_eq!(resolved(&mut island), [answer("2", "deny")]);
         island.draw_once(&at(ms + 760));
-        keep(&island.face, "agent-denied");
+        keep(&island.face, island.island.smoke(), "agent-denied");
     }
 
     #[test]
@@ -4457,5 +4569,43 @@ mod tests {
         });
         off.hear(Said::Toggle("assistant".into()), &at(0));
         assert_eq!(off.view(), View::Closed);
+    }
+    #[test]
+    fn glass_is_cut_to_the_island() {
+        for (shape, tint) in [(Shape::Notch, 0), (Shape::Pill, 100)] {
+            let mut island = talks(Settings {
+                island_theme: Theme::Glass,
+                island_shape: shape,
+                glass_tint: tint,
+                system_enabled: true,
+                ..Settings::default()
+            });
+            // Without a blur behind it words could not be read.
+            assert_eq!(island.smoke(), None);
+            island.blurs = true;
+            let name = format!("glass-{shape:?}");
+            settle(&mut island, 0, &format!("{name}-closed"));
+            let whole = island.face.whole(scale());
+            assert!(!whole.is_empty());
+            island.hear(Said::Toggle("home".into()), &at(0));
+            settle(&mut island, 0, &format!("{name}-home"));
+            let (bounds, _) = picture(&mut island, &at(5000));
+            let whole = island.face.whole(1.0);
+            for [x, y, w, h] in &whole {
+                assert!(*x as f32 >= bounds.x && (x + w) as f32 <= bounds.right());
+                assert!(*y as f32 >= bounds.y && (y + h) as f32 <= bounds.bottom());
+            }
+            let area: i32 = whole.iter().map(|[_, _, w, h]| w * h).sum();
+            assert!(area as f32 > 0.9 * bounds.w * bounds.h);
+            // Its middle is see-through, its rows of buttons are not much more.
+            let (w, h) = (WIDTH as usize, HEIGHT as usize);
+            let mut pixels = vec![0; w * h * 4];
+            let part = [0, 0, w as u32, h as u32];
+            island.face.put(&mut pixels, w * 4, part, island.smoke());
+            let inside = (bounds.bottom() as usize - 6) * w + w / 2;
+            assert!((130..240).contains(&pixels[inside * 4 + 3]));
+            press(&mut island, |a| *a == Action::Show(Page::System), &at(5000));
+            settle(&mut island, 5010, &format!("{name}-system"));
+        }
     }
 }

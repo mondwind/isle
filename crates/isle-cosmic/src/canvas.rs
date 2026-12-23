@@ -376,9 +376,42 @@ pub struct Canvas<'a, A> {
     pub alpha: f32,
     /// Only this much of the window is drawn to and pressed in, when a list scrolls.
     pub clip: Option<Rect>,
+    /// On glass: greys are panes of white, the signal colours and grey words a step brighter.
+    pub glass: bool,
 }
 
 impl<A> Canvas<'_, A> {
+    /// `rgb` on glass, lifted a quarter towards white if it is a colour.
+    fn lifted(&self, rgb: Rgb) -> Rgb {
+        let most = rgb.into_iter().fold(0.0, f32::max);
+        let least = rgb.into_iter().fold(1.0, f32::min);
+        if self.glass && most - least > 0.3 {
+            rgb.map(|part| part + (1.0 - part) * 0.25)
+        } else {
+            rgb
+        }
+    }
+
+    /// A word's or an icon's.
+    fn inked(&self, rgb: Rgb, alpha: f32) -> (Rgb, f32) {
+        let alpha = match alpha {
+            _ if !self.glass || rgb != WHITE => alpha,
+            0.4.. => alpha + (1.0 - alpha) * 0.35,
+            _ => alpha * 1.17,
+        };
+        (self.lifted(rgb), alpha)
+    }
+
+    /// A surface's.
+    fn paned(&self, rgb: Rgb, alpha: f32) -> (Rgb, f32) {
+        let dark = rgb.iter().all(|part| (0.09..0.3).contains(part));
+        if self.glass && dark {
+            (WHITE, alpha * rgb[0] * 0.8)
+        } else {
+            (self.lifted(rgb), alpha)
+        }
+    }
+
     /// On a whole device pixel.
     fn snap(&self, v: f32) -> f32 {
         (v * self.scale).round() / self.scale
@@ -450,6 +483,7 @@ impl<A> Canvas<'_, A> {
             return;
         };
         let mask = self.held(&rect);
+        let (rgb, alpha) = self.paned(rgb, alpha);
         let (paint, at) = (self.paint(rgb, alpha), self.at());
         self.layer
             .fill_path(&path, &paint, FillRule::Winding, at, mask.as_deref());
@@ -511,6 +545,7 @@ impl<A> Canvas<'_, A> {
 
     /// Isle's icon `name`, `size` px, in one colour.
     pub fn icon(&mut self, name: &'static str, cx: f32, cy: f32, size: f32, rgb: Rgb, alpha: f32) {
+        let (rgb, alpha) = self.inked(rgb, alpha);
         if !self.visible(&Rect::round(cx, cy, size, size)) {
             return;
         }
@@ -559,6 +594,7 @@ impl<A> Canvas<'_, A> {
     /// there are under two.
     pub fn graph(&mut self, points: &[(f32, f32)], rect: Rect, rgb: Rgb, filled: bool) {
         const LINE: f32 = 1.5;
+        let rgb = if self.glass { WHITE } else { rgb };
         let flat = [(0.0, 0.0), (1.0, 0.0)];
         let known = points.len() > 1;
         if !known && !filled {
@@ -751,6 +787,7 @@ impl<A> Canvas<'_, A> {
         }
         let left = ((x + self.shift.0) * self.scale).round();
         let top = ((cy + self.shift.1) * self.scale - words.height / 2.0).round();
+        let (rgb, alpha) = self.inked(rgb, alpha);
         let alpha = alpha * self.alpha;
         let clip = self.clip_px();
         for run in words.buffer.layout_runs() {

@@ -17,7 +17,7 @@ use crate::canvas::{Art, Canvas, RED, Rect, Rgb, Style, Target, WHITE, figures, 
 use crate::island::Key;
 use crate::model::Catalog;
 use crate::pages::Page;
-use crate::settings::{Notices, Settings, cosmic, cosmic_folders};
+use crate::settings::{Notices, Settings, Theme as Look, cosmic, cosmic_folders};
 
 pub const SIZE: (u32, u32) = (800, 620);
 pub const LEAST: (u32, u32) = (620, 420);
@@ -330,6 +330,8 @@ pub struct Prefs {
     said: Option<Job>,
     /// The AIs signed in, as isled last found them.
     pub models: HashMap<String, Catalog>,
+    /// Whether COSMIC blurs what is behind a window, for the glass.
+    pub blurs: bool,
     pointer: Option<(f32, f32)>,
     targets: Vec<Target<Act>>,
     /// The rows as last drawn: top and bottom, before scrolling.
@@ -355,6 +357,7 @@ impl Prefs {
             picking: None,
             said: None,
             models: HashMap::new(),
+            blurs: true,
             pointer: None,
             targets: Vec::new(),
             drawn: Vec::new(),
@@ -483,6 +486,31 @@ impl Prefs {
                         "Joined to the top of the screen, or floating free",
                         &[("Notch", "notch"), ("Pill", "pill")],
                     ),
+                    self.choice(
+                        "island-theme",
+                        "Look",
+                        if self.blurs {
+                            "Black, or glass that shows what is behind it, blurred"
+                        } else {
+                            "Glass needs a newer COSMIC, one that blurs what is behind windows"
+                        },
+                        &[("Black", "black"), ("Glass", "glass")],
+                    )
+                    .when(self.blurs),
+                    self.number(
+                        "glass-tint",
+                        "Glass",
+                        "From clear to dark",
+                        0,
+                        100,
+                        20,
+                        |n| match n {
+                            0 => "Clear".into(),
+                            100 => "Dark".into(),
+                            n => format!("{n} %"),
+                        },
+                    )
+                    .when(self.blurs && set.island_theme == Look::Glass),
                     self.switch(
                         "icon-only-tabs",
                         "Icon-only tabs",
@@ -1364,6 +1392,7 @@ impl Prefs {
             shift: (0.0, 0.0),
             alpha: 1.0,
             clip: None,
+            glass: false,
         };
         c.fill(Rect::new(0.0, 0.0, wide, tall), 0.0, theme.back, 1.0);
         self.draw_sections(&mut c, tall);

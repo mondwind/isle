@@ -17,6 +17,16 @@ pub enum Shape {
     Pill,
 }
 
+/// Black, or see-through with what is behind it blurred. GNOME's two other glasses are that one here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Black,
+    #[serde(alias = "clear", alias = "crystal")]
+    Glass,
+}
+
 /// 12- or 24-hour, or as COSMIC's own clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClockFormat {
@@ -87,6 +97,9 @@ impl Places {
 #[serde(default, rename_all = "kebab-case")]
 pub struct Settings {
     pub island_shape: Shape,
+    pub island_theme: Theme,
+    /// How dark the glass is (%).
+    pub glass_tint: u32,
     pub island_monitor: Monitor,
     pub open_on: OpenOn,
     /// How long the pointer rests on the island before it opens (ms).
@@ -202,6 +215,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             island_shape: Shape::Notch,
+            island_theme: Theme::Black,
+            glass_tint: 0,
             island_monitor: Monitor::Primary,
             open_on: OpenOn::Hover,
             hover_delay: 120,

@@ -40,6 +40,10 @@ use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
+    self, ExtBackgroundEffectManagerV1,
+};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
     self, ExtIdleNotificationV1,
@@ -109,6 +113,7 @@ pub fn run() -> anyhow::Result<()> {
     let shm = Shm::bind(&globals, &qh)?;
     let pool = SlotPool::new((WIDTH * HEIGHT) as usize * 4, &shm)?;
     let extra = globals.bind(&qh, 1..=1, Extra).ok();
+    let blurs = globals.bind(&qh, 1..=1, Extra).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, Extra).ok();
     let idle = globals.bind(&qh, 1..=1, Extra).ok();
     let overlaps = globals.bind(&qh, 1..=1, Extra).ok();
@@ -152,6 +157,7 @@ pub fn run() -> anyhow::Result<()> {
         shm,
         pool,
         scales: extra,
+        blurs,
         viewporter,
         idle_notifier: idle,
         idle: None,
@@ -217,6 +223,9 @@ struct Surface {
     layer: LayerSurface,
     viewport: Option<WpViewport>,
     fraction: Option<WpFractionalScaleV1>,
+    blur: Option<ExtBackgroundEffectSurfaceV1>,
+    /// Where what is behind is blurred.
+    blurred: Vec<[i32; 4]>,
     overlap: Option<ZcosmicOverlapNotificationV1>,
     /// COSMIC said how large it is: it can be drawn.
     ready: bool,
@@ -271,6 +280,7 @@ pub struct Window {
     shm: Shm,
     pool: SlotPool,
     scales: Option<WpFractionalScaleManagerV1>,
+    blurs: Option<ExtBackgroundEffectManagerV1>,
     viewporter: Option<WpViewporter>,
     idle_notifier: Option<ExtIdleNotifierV1>,
     idle: Option<ExtIdleNotificationV1>,
@@ -326,6 +336,8 @@ impl Window {
             .as_ref()
             .filter(|_| viewport.is_some())
             .map(|scales| scales.get_fractional_scale(&surface, &self.qh, Extra));
+        let blur = (self.blurs.as_ref())
+            .map(|blurs| blurs.get_background_effect(&surface, &self.qh, Extra));
         // Below a fullscreen app, over the panel.
         let layer = self.layers.create_layer_surface(
             &self.qh,
@@ -355,6 +367,8 @@ impl Window {
             layer,
             viewport,
             fraction,
+            blur,
+            blurred: Vec::new(),
             overlap: None,
             ready: false,
             scale: 1.0,
@@ -569,7 +583,7 @@ impl Window {
         let picture = self.capture.due();
         self.next = next.into_iter().chain(probe).chain(picture).min();
         if let Some(dialog) = &mut self.dialog {
-            dialog.models(&self.island.model.models);
+            dialog.knows(&self.island.model.models, self.island.blurs);
         }
         self.draw_dialog();
         self.keyboard_mode();
@@ -627,9 +641,10 @@ impl Window {
         };
         let drawn = &mut surface.buffers[index];
         if let Some(pixels) = self.pool.canvas(&drawn.buffer) {
+            let part = union(drawn.part, part);
             surface
                 .face
-                .put(pixels, size.0 as usize * 4, union(drawn.part, part));
+                .put(pixels, size.0 as usize * 4, part, self.island.smoke());
         }
         drawn.part = part;
         let wl = surface.layer.wl_surface();
@@ -656,6 +671,25 @@ impl Window {
             region.add(input[0], input[1], input[2] - input[0], input[3] - input[1]);
             surface.layer.set_input_region(Some(region.wl_region()));
             surface.input = Some(input);
+        }
+        let behind = if self.island.smoke().is_some() {
+            surface.face.whole(scale)
+        } else {
+            Vec::new()
+        };
+        if surface.blurred != behind
+            && let Some(blur) = &surface.blur
+        {
+            let region = Region::new(&self.compositor)
+                .ok()
+                .filter(|_| !behind.is_empty());
+            if let Some(region) = &region {
+                for [x, y, w, h] in &behind {
+                    region.add(*x, *y, *w, *h);
+                }
+            }
+            blur.set_blur_region(region.as_ref().map(|region| region.wl_region()));
+            surface.blurred = behind;
         }
         wl.frame(&self.qh, FrameCallbackData(wl.clone()));
         surface.waits = true;
@@ -1390,6 +1424,7 @@ silent!(
     WpFractionalScaleManagerV1,
     WpViewporter,
     WpViewport,
+    ExtBackgroundEffectSurfaceV1,
     ExtIdleNotifierV1,
     ExtDataControlManagerV1,
     ZwpVirtualKeyboardManagerV1,
@@ -1398,6 +1433,24 @@ silent!(
     ZcosmicToplevelManagerV1,
     ZcosmicOverlapNotifyV1,
 );
+
+impl Dispatch2<ExtBackgroundEffectManagerV1, Window> for Extra {
+    fn event(
+        &self,
+        window: &mut Window,
+        _: &ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
+        use ext_background_effect_manager_v1::{Capability, Event};
+        if let Event::Capabilities { flags } = event {
+            let blur = flags.into_result().unwrap_or(Capability::empty());
+            window.island.blurs = blur.contains(Capability::Blur);
+            window.changed();
+        }
+    }
+}
 
 impl Dispatch2<WpFractionalScaleV1, Window> for Extra {
     fn event(
@@ -1476,6 +1529,9 @@ impl Drop for Surface {
     fn drop(&mut self) {
         if let Some(overlap) = &self.overlap {
             overlap.destroy();
+        }
+        if let Some(blur) = &self.blur {
+            blur.destroy();
         }
         if let Some(fraction) = &self.fraction {
             fraction.destroy();

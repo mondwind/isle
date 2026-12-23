@@ -808,7 +808,15 @@ impl Light {
     }
 
     /// Lights the edge of the island as `outline` has it, before anything is drawn on it. `still`: nothing moves.
-    pub fn draw(&self, layer: &mut Pixmap, outline: &Outline, scale: f32, share: f32, still: bool) {
+    pub fn draw(
+        &self,
+        layer: &mut Pixmap,
+        outline: &Outline,
+        scale: f32,
+        share: f32,
+        still: bool,
+        glass: bool,
+    ) {
         let time = self.last;
         // Opening, it bursts up from the bottom, then settles round it.
         let bloom = if still {
@@ -825,11 +833,12 @@ impl Light {
             bloom,
         };
         let colors = self.bot.palette().glow;
-        shine(layer, outline, scale, motion, &colors, share.into());
+        shine(layer, outline, scale, motion, &colors, share.into(), glass);
     }
 }
 
 /// The light along the sides and the bottom of `outline`, in `colors`, `strength` of it.
+#[allow(clippy::too_many_arguments)]
 fn shine(
     layer: &mut Pixmap,
     outline: &Outline,
@@ -837,6 +846,7 @@ fn shine(
     motion: Motion,
     colors: &[[f64; 3]],
     strength: f64,
+    glass: bool,
 ) {
     let scale = f64::from(scale);
     let top = outline.pill.map_or(0.0, |(gap, _)| gap) * scale;
@@ -846,7 +856,7 @@ fn shine(
     if right - left < 2.0 || bottom - top < 2.0 {
         return;
     }
-    let rim = aura::rim(bottom, top, motion, strength, scale, false);
+    let rim = aura::rim(bottom, top, motion, strength, scale, glass);
     let knee = aura::knee(motion.bloom);
     let first = left.floor().max(0.0) as usize;
     let last = (right.ceil() as usize).min(layer.width() as usize);
@@ -854,7 +864,7 @@ fn shine(
     let columns: Vec<[[f32; 3]; 3]> = {
         let flows = rim
             .flows
-            .map(|flow| aura::stops(colors, &flow, rim.work, false));
+            .map(|flow| aura::stops(colors, &flow, rim.work, glass));
         let at = |stops: &[(f64, [f64; 4])], x: f64| {
             let place = x * aura::STOPS as f64;
             let from = (place.floor() as usize).min(aura::STOPS - 1);
@@ -951,6 +961,7 @@ mod tests {
             motion,
             &[[1.0, 0.5, 0.2]; 3],
             1.0,
+            false,
         );
         let bright = |x: usize, y: usize| layer.pixels()[y * 200 + x].alpha();
         assert!(bright(100, 88) > 80);
