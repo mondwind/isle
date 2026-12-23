@@ -5,7 +5,7 @@
 
 use isle_core::timer;
 
-use super::{Action, Cx, Draw, Page, apps, calendar, music, reminders, usage};
+use super::{Action, Cx, Draw, Page, apps, calendar, music, reminders, system, usage};
 use crate::canvas::{ORANGE, RED, Rect, WHITE, figures, style};
 use crate::model::Model;
 use crate::settings::Settings;
@@ -103,6 +103,11 @@ pub fn draw(c: &mut Draw, cx: &mut Cx, area: Rect) {
                 Page::Apps => used(c, cx, body),
                 Page::Devices => devices(c, cx, body),
                 Page::Usage => limits(c, cx, body),
+                Page::System => {
+                    if !system::meters(c, cx, body) {
+                        quiet(c, body, page.icon(true), "CPU and memory are off");
+                    }
+                }
                 Page::Call | Page::Home | Page::Calendar | Page::Shelf => {}
             }
         }

@@ -440,6 +440,8 @@ pub struct Model {
     /// The AIs that take Isle's hook.
     pub agents: HashMap<String, Agent>,
     pub apps: AppTimes,
+    /// The computer's own use, which the island reads itself.
+    pub board: crate::monitor::Board,
     pub clips: Vec<Clip>,
     pub shelf: Vec<Parked>,
     pub share: Share,

@@ -12,6 +12,7 @@ pub mod music;
 pub mod notifications;
 pub mod reminders;
 pub mod shelf;
+pub mod system;
 pub mod timer;
 pub mod usage;
 
@@ -47,11 +48,12 @@ pub enum Page {
     Apps,
     Devices,
     Usage,
+    System,
 }
 
 impl Page {
     /// Those that are always there.
-    pub const ALL: [Page; 10] = [
+    pub const ALL: [Page; 11] = [
         Page::Home,
         Page::Music,
         Page::Notifications,
@@ -62,6 +64,7 @@ impl Page {
         Page::Apps,
         Page::Devices,
         Page::Usage,
+        Page::System,
     ];
 
     /// The GNOME extension's name for it, in settings and in `--open`.
@@ -78,6 +81,7 @@ impl Page {
             Page::Apps => "apps",
             Page::Devices => "devices",
             Page::Usage => "usage",
+            Page::System => "system",
         }
     }
 
@@ -100,6 +104,7 @@ impl Page {
             Page::Apps => "Apps",
             Page::Devices => "Devices",
             Page::Usage => "Usage",
+            Page::System => "System",
         }
     }
 
@@ -126,6 +131,7 @@ impl Page {
             (Page::Apps, true) => "apps-fill",
             (Page::Usage, false) => "gauge",
             (Page::Usage, true) => "gauge-fill",
+            (Page::System, _) => "display-symbolic",
             (Page::Devices, false) => "headphones",
             (Page::Devices, true) => "headphones-fill",
         }
@@ -158,6 +164,7 @@ impl Page {
             .filter(|page| match page {
                 Page::Devices => settings.devices_page,
                 Page::Apps => settings.app_usage,
+                Page::System => settings.system_enabled,
                 Page::Usage => !usage::plans(&model.usage.providers, settings).is_empty(),
                 _ => true,
             })
@@ -567,7 +574,7 @@ mod tests {
     fn one_page_is_always_left() {
         let mut settings = Settings::default();
         let model = Model::default();
-        for page in [Page::Devices, Page::Apps, Page::Usage] {
+        for page in [Page::Devices, Page::Apps, Page::Usage, Page::System] {
             assert!(!Page::shown(&settings, &model).contains(&page));
         }
         settings.page_order = ["timer", "nonsense", "home", "timer"]

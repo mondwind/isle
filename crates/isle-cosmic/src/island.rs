@@ -27,6 +27,7 @@ use crate::clipboard::{History, Put};
 use crate::deeds::Deed;
 use crate::files;
 use crate::model::{Code, Model, Share, SystemEvent};
+use crate::monitor::{self, Wanted};
 use crate::notes::{self, Kept, Rank};
 use crate::pages::shelf::{Flash, Tab};
 use crate::pages::{self, Action, Cx, Draw, Field, Page, Ui, calendar, home, reminders};
@@ -342,10 +343,22 @@ pub enum Want {
     Mute(bool),
     /// A window is to do this.
     Make(isize, Move),
+    /// Read how the computer is used; afresh, without rates yet.
+    Sample(Wanted, bool),
     /// Read the text selected in this window.
     Selected(isize),
     /// Something outside the island, by its number.
     Do(u64, Deed),
+}
+
+/// The reading of the computer's use: only while it shows.
+#[derive(Debug, Default)]
+struct Samples {
+    on: bool,
+    /// The next is the first.
+    anew: bool,
+    asked: bool,
+    next: Option<Instant>,
 }
 
 pub struct Island {
@@ -361,6 +374,7 @@ pub struct Island {
     waiting: VecDeque<Alert>,
     /// The new song's alert, once its cover is there or it waited long enough for it.
     song: Option<Instant>,
+    samples: Samples,
     /// Alarms up to here were said (ms since 1970).
     said_to: i64,
     reminded: HashSet<u64>,
@@ -507,6 +521,7 @@ impl Island {
             alert: None,
             waiting: VecDeque::new(),
             song: None,
+            samples: Samples::default(),
             said_to: now.ms(),
             reminded: HashSet::new(),
             phase: None,
@@ -739,6 +754,18 @@ impl Island {
             Said::Hooked(ai, on, done) => self.hooked(ai, on, done, now),
             Said::Voice(level) => self.voice_heard(level),
             Said::Unasked(count, why) => self.unasked(count, why, now),
+            Said::Sampled(sample) => {
+                self.model.board.take(&sample);
+                // The second comes soon: a rate needs two.
+                if std::mem::take(&mut self.samples.asked) {
+                    let gap = if std::mem::take(&mut self.samples.anew) {
+                        monitor::FIRST_GAP
+                    } else {
+                        Duration::from_secs(self.settings.system_interval.clamp(1, 10))
+                    };
+                    self.samples.next = Some(now.steady + gap);
+                }
+            }
             Said::Selected(text) => self.selected(&text, now),
             Said::Did(id, outcome) => self.did(id, outcome, now),
             Said::Notice(text, good) => {
@@ -1984,6 +2011,7 @@ impl Island {
             self.ui.flash = None;
         }
         self.remind(now);
+        self.sample(now);
         let times = self.settings.app_usage && self.model.service;
         self.timing.set(times, now.steady, now.ms());
         // With the clock's tick, which comes each minute anyway.
@@ -1993,6 +2021,33 @@ impl Island {
             && self.ui.page == Page::Apps
         {
             self.call("AppUsage1", "GetStats", Body::None);
+        }
+    }
+
+    /// Asks how the computer is used, while its page or its card on Home shows.
+    fn sample(&mut self, now: &Now) {
+        let wanted = Wanted::of(&self.settings);
+        let page = self.ui.page;
+        let shows = self.view() == View::Open
+            && self.settings.system_enabled
+            && wanted.any()
+            && (page == Page::System
+                || page == Page::Home
+                    && home::cards(&self.settings, &self.model).contains(&Page::System));
+        if !shows {
+            self.samples = Samples::default();
+        } else if !self.samples.on {
+            self.model.board.back(now.steady);
+            self.samples = Samples {
+                on: true,
+                anew: true,
+                asked: false,
+                next: Some(now.steady + monitor::SETTLES),
+            };
+        } else if self.samples.next.is_some_and(|at| at <= now.steady) {
+            self.samples.next = None;
+            self.samples.asked = true;
+            self.wants.push(Want::Sample(wanted, self.samples.anew));
         }
     }
 
@@ -2047,6 +2102,7 @@ impl Island {
             self.opens,
             self.closes,
             self.song,
+            self.samples.next,
             resting,
             agents,
             voice,
@@ -2694,6 +2750,7 @@ impl Island {
                 Page::Notifications => pages::notifications::draw(c, cx, area),
                 Page::Apps => pages::apps::draw(c, cx, area),
                 Page::Usage => pages::usage::draw(c, cx, area),
+                Page::System => pages::system::draw(c, cx, area),
                 Page::Shelf => pages::shelf::draw(c, cx, area),
             }
         });
@@ -3215,6 +3272,7 @@ mod tests {
         let settings = Settings {
             devices_page: true,
             app_usage: true,
+            system_enabled: true,
             home_cards: Page::ALL.map(|page| page.id().to_owned()).to_vec(),
             ..Settings::default()
         };
@@ -3264,6 +3322,20 @@ mod tests {
             "week":[{"id":"org.mozilla.firefox","name":"Firefox","ms":57620000}],"month":[]}"#;
         told(&mut island, "AppUsage1", "GetStats", times.into(), &at(0));
         island.hear(Said::Toggle("home".into()), &at(0));
+        let start = Instant::now();
+        for i in 0..40_u32 {
+            let part = f64::from(i * 37 % 100) / 100.0;
+            let sample = monitor::Sample {
+                at: start + Duration::from_secs(u64::from(i) * 2),
+                cpu: Some(monitor::Level::At(part * 0.8)),
+                cores: 16,
+                degrees: Some(61),
+                memory: Some(monitor::Level::At((11.4e9, 33.1e9))),
+                gpu: Some(monitor::Level::At(part * part)),
+                network: Some(monitor::Level::At((part * 3e6, part * part * 9e5))),
+            };
+            island.hear(Said::Sampled(sample), &at(0));
+        }
         let mut ms = settle(&mut island, 0, "home-devices");
         for page in [
             Page::Music,
@@ -3275,6 +3347,7 @@ mod tests {
             Page::Apps,
             Page::Devices,
             Page::Usage,
+            Page::System,
         ] {
             press(&mut island, |a| *a == Action::Show(page), &at(ms));
             assert_eq!(island.page(), page);

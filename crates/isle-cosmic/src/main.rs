@@ -20,6 +20,7 @@ mod island;
 mod levels;
 mod mics;
 mod model;
+mod monitor;
 mod notes;
 mod overlap;
 mod pages;

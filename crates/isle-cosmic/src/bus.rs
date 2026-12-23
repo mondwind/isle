@@ -82,6 +82,8 @@ pub enum Said {
     Did(u64, Outcome),
     /// The text selected, which the assistant asked for.
     Selected(String),
+    /// How the computer is used.
+    Sampled(crate::monitor::Sample),
     /// Something was copied.
     Copied(Copied),
     /// isled keeps the last text copied as this.
@@ -261,7 +263,7 @@ struct Own(Sender<Said>);
 impl Own {
     /// Opens the island on `page` with the keyboard in it, or closes it when it is open there.
     fn toggle(&self, page: &str) -> zbus::fdo::Result<()> {
-        if !page.is_empty() && crate::pages::place(page).is_none() {
+        if !matches!(page, "" | "assistant") && crate::pages::place(page).is_none() {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "no page called `{page}`"
             )));

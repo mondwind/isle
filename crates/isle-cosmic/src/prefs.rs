@@ -598,11 +598,13 @@ impl Prefs {
     fn pages(&self) -> Vec<Group> {
         let set = &self.settings;
         let order = Page::order(set);
+        let system = |row: Row| row.when(set.system_enabled);
         let last = order.len() - 1;
         let tabs = order.iter().enumerate().map(|(i, page)| {
             let (on, act) = match page {
                 Page::Devices => (set.devices_page, "devices-page"),
                 Page::Apps => (set.app_usage, "app-usage"),
+                Page::System => (set.system_enabled, "system-enabled"),
                 _ => (!set.hidden_pages.iter().any(|id| id == page.id()), ""),
             };
             let act = if act.is_empty() {
@@ -614,6 +616,7 @@ impl Prefs {
                 Page::Devices => "Bluetooth devices and their batteries",
                 Page::Apps => "Times the app in front, on this computer only",
                 Page::Usage => "Shows once an AI is signed in",
+                Page::System => "Live CPU, GPU, memory and network usage",
                 _ => "",
             };
             let up = (i > 0).then(|| Act::Move(*page, false));
@@ -629,6 +632,7 @@ impl Prefs {
             ("apps", "Apps", "apps"),
             ("devices", "Devices", "headphones"),
             ("usage", "AI Usage", "gauge"),
+            ("system", "System", "display-symbolic"),
         ]
         .map(|(id, name, icon)| {
             let on = set.home_cards.iter().any(|card| card == id);
@@ -656,6 +660,42 @@ impl Prefs {
                     "Forget every day recorded so far",
                     "Clear",
                 )],
+            },
+            Group {
+                title: "System",
+                note: "Read only while the page, or its card on Home, shows.",
+                rows: vec![
+                    system(self.switch(
+                        "system-cpu",
+                        "CPU",
+                        "Combined use across all processors, and their temperature",
+                    )),
+                    system(self.switch(
+                        "system-memory",
+                        "Memory",
+                        "Used and total RAM, and its share",
+                    )),
+                    system(self.switch(
+                        "system-gpu",
+                        "GPU",
+                        "Use as AMD, Intel or NVIDIA graphics report it",
+                    )),
+                    system(self.switch("system-network", "Network", "Download and upload speeds")),
+                    system(self.switch(
+                        "system-network-graph",
+                        "Graphs",
+                        "Each card\u{2019}s last minute as a small graph",
+                    )),
+                    system(self.number(
+                        "system-interval",
+                        "Refresh interval",
+                        "Between samples",
+                        1,
+                        10,
+                        1,
+                        |n| format!("{n} s"),
+                    )),
+                ],
             },
         ]
     }

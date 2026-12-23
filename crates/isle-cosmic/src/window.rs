@@ -5,7 +5,7 @@
 //! round it. Only the island itself takes the pointer; everything beside it goes to what is behind.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -69,6 +69,7 @@ use crate::drag::Drags;
 use crate::files;
 use crate::island::{Button, Face, HEIGHT, Island, Key, Keyboard, Now, Over, View, WIDTH, Want};
 use crate::mics;
+use crate::monitor::Reader;
 use crate::overlap::zcosmic_overlap_notification_v1::{self, ZcosmicOverlapNotificationV1};
 use crate::overlap::zcosmic_overlap_notify_v1::ZcosmicOverlapNotifyV1;
 use crate::protocols::toplevel_info::zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1;
@@ -161,6 +162,7 @@ pub fn run() -> anyhow::Result<()> {
         typed_into: false,
         xdg: XdgShell::bind(&globals, &qh).ok(),
         dialog: None,
+        reader: Arc::default(),
         drags,
         said,
         overlaps,
@@ -262,6 +264,8 @@ pub struct Window {
     xdg: Option<XdgShell>,
     /// Isle's settings, while they are open.
     dialog: Option<Dialog>,
+    /// Reads the computer's use, off this thread.
+    reader: Arc<Mutex<Reader>>,
     compositor: CompositorState,
     layers: LayerShell,
     shm: Shm,
@@ -734,6 +738,16 @@ impl Window {
                 if let Some(seat) = self.seats.seats().next() {
                     self.windows.show(id, &seat);
                 }
+            }
+            Want::Sample(wanted, anew) => {
+                let reader = self.reader.clone();
+                std::thread::spawn({
+                    let said = self.said.clone();
+                    move || {
+                        let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+                        said.send(Said::Sampled(reader.sample(wanted, anew))).ok();
+                    }
+                });
             }
             Want::Selected(id) => {
                 let read = self.clipboard.selection(id);

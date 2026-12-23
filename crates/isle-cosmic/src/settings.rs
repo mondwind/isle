@@ -131,6 +131,14 @@ pub struct Settings {
     pub devices_page: bool,
     /// Times the app in front, for the Apps page.
     pub app_usage: bool,
+    /// The System page, its cards, their graphs, and the seconds between samples.
+    pub system_enabled: bool,
+    pub system_cpu: bool,
+    pub system_gpu: bool,
+    pub system_memory: bool,
+    pub system_network: bool,
+    pub system_network_graph: bool,
+    pub system_interval: u64,
     /// How much of the user's AI plans is used, asked of each AI's own service with the sign-in it has here.
     pub usage_enabled: bool,
     pub usage_claude: bool,
@@ -225,6 +233,13 @@ impl Default for Settings {
             event_alert_minutes: 5,
             devices_page: false,
             app_usage: false,
+            system_enabled: false,
+            system_cpu: true,
+            system_gpu: true,
+            system_memory: true,
+            system_network: true,
+            system_network_graph: true,
+            system_interval: 2,
             usage_enabled: true,
             usage_claude: true,
             usage_codex: true,

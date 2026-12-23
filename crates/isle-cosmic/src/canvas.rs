@@ -555,6 +555,57 @@ impl<A> Canvas<'_, A> {
         true
     }
 
+    /// A line through `points` (0 to 1 each way, up from the bottom) in `rect`, `filled` faintly below; a flat one while
+    /// there are under two.
+    pub fn graph(&mut self, points: &[(f32, f32)], rect: Rect, rgb: Rgb, filled: bool) {
+        const LINE: f32 = 1.5;
+        let flat = [(0.0, 0.0), (1.0, 0.0)];
+        let known = points.len() > 1;
+        if !known && !filled {
+            return;
+        }
+        let (base, high) = (rect.bottom() - LINE, rect.h - 2.0 * LINE);
+        let mut path = PathBuilder::new();
+        for (i, (along, up)) in (if known { points } else { &flat }).iter().enumerate() {
+            let x = rect.x + LINE + along * (rect.w - 2.0 * LINE);
+            let y = base - up * high;
+            if i == 0 {
+                path.move_to(x, y);
+            } else {
+                path.line_to(x, y);
+            }
+        }
+        let below = known.then(|| {
+            let mut below = path.clone();
+            below.line_to(rect.x + LINE + (rect.w - 2.0 * LINE), base);
+            below.line_to(rect.x + LINE + points[0].0 * (rect.w - 2.0 * LINE), base);
+            below.close();
+            below.finish()
+        });
+        let mask = self.held(&rect);
+        let at = self.at();
+        if filled && let Some(Some(below)) = below {
+            let paint = self.paint(rgb, 0.16);
+            self.layer
+                .fill_path(&below, &paint, FillRule::Winding, at, mask.as_deref());
+        }
+        let Some(path) = path.finish() else { return };
+        let stroke = Stroke {
+            width: LINE,
+            line_cap: LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Stroke::default()
+        };
+        let alpha = match (known, filled) {
+            (false, _) => 0.25,
+            (true, true) => 0.95,
+            (true, false) => 0.5,
+        };
+        let paint = self.paint(rgb, alpha);
+        self.layer
+            .stroke_path(&path, &paint, &stroke, at, mask.as_deref());
+    }
+
     /// A round-cornered line around `rect`, half of it outside.
     pub fn outline(&mut self, rect: Rect, radius: f32, line: f32, rgb: Rgb, alpha: f32) {
         let Some(path) = rounded(rect, radius) else {
